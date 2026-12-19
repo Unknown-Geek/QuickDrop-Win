@@ -4,8 +4,8 @@
 //!
 //! Ties together mDNS discovery, the TCP listener, encrypted Quick Share
 //! session handshakes, PIN-verified transfer consent, file/text/URL/Wi-Fi
-//! transfers, QR pairing, notification mirroring, two-way clipboard sync
-//! (Windows / Android, plus optional Mac relay), and the Windows system tray icon.
+//! transfers, QR pairing, notification mirroring, two-way clipboard sync, and
+//! the Windows system tray icon.
 
 mod clipboard;
 mod clipboard_sync;
@@ -395,7 +395,6 @@ async fn run_pair_with_cli(
     use_case: PairingUseCase,
     endpoint_id: [u8; 4],
     hostname: String,
-    local_device_type: model::DeviceType,
     identity: Arc<identity::IdentityManager>,
     trust_store: Arc<trust::TrustStore>,
 ) -> Result<()> {
@@ -405,7 +404,8 @@ async fn run_pair_with_cli(
         endpoint_id,
     )
     .await?;
-    let local_endpoint_info = endpoint_info::EndpointInfo::new(&hostname, local_device_type);
+    let local_endpoint_info =
+        endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
 
     println!(
         "Requesting {} QR pairing from {} ({})...",
@@ -455,7 +455,6 @@ async fn run_send_cli(
     target_filter: Option<String>,
     endpoint_id: [u8; 4],
     hostname: String,
-    local_device_type: model::DeviceType,
     identity: Arc<identity::IdentityManager>,
     trust_store: Arc<trust::TrustStore>,
 ) -> Result<()> {
@@ -469,7 +468,8 @@ async fn run_send_cli(
         SendRequest::Text(text) => format!("text ({} bytes)", text.len()),
     };
 
-    let local_endpoint_info = endpoint_info::EndpointInfo::new(&hostname, local_device_type);
+    let local_endpoint_info =
+        endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
     let selected = discover_and_select_peer(
         target_filter.as_deref(),
         &format!("send {summary}"),
@@ -546,24 +546,22 @@ async fn run_daemon(
         endpoint_id,
         hostname,
     } = ctx;
-    let local_device_type = settings.local_device_type();
-    let local_endpoint_info = endpoint_info::EndpointInfo::new(&hostname, local_device_type);
+    let local_endpoint_info =
+        endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
     let save_dir = settings.download_dir.clone();
     tracing::info!(
-        "loaded device identity {} (hostname={hostname:?}, type={local_device_type:?}, trusted_devices={}, downloads={})",
+        "loaded device identity {} (hostname={hostname:?}, trusted_devices={}, downloads={})",
         identity.key_id_hex(),
         trust_store.trusted_certificates().len(),
         save_dir.display()
     );
     tracing::info!(
-        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={} allow_pairing_requests={} relay_to_computers={} advertise_as_tablet={}",
+        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={} allow_pairing_requests={}",
         settings.clipboard_sync_enabled,
         settings.clipboard_sync_computers,
         settings.notification_sync_enabled,
         settings.auto_accept_trusted,
         settings.allow_pairing_requests,
-        settings.relay_to_computers,
-        settings.advertise_as_tablet,
     );
     let initial_pairing_mode = opts
         .pairing_mode
@@ -633,8 +631,6 @@ async fn run_daemon(
     let peers: Arc<RwLock<mdns::PeerRegistry>> = Arc::new(RwLock::new(mdns::PeerRegistry::new()));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(settings.clipboard_sync_enabled));
     let clipboard_sync_computers = Arc::new(AtomicBool::new(settings.clipboard_sync_computers));
-    let relay_to_computers = Arc::new(AtomicBool::new(settings.relay_to_computers));
-    let advertise_as_tablet = Arc::new(AtomicBool::new(settings.advertise_as_tablet));
     let notification_sync_enabled = settings.notification_sync_enabled;
     let auto_accept_trusted = settings.auto_accept_trusted;
     let clipboard_manager = clipboard::ClipboardManager::new();
@@ -643,15 +639,12 @@ async fn run_daemon(
         clipboard_sync::ClipboardSyncCoordinator::new(clipboard_sync::ClipboardSyncConfig {
             enabled: clipboard_sync_enabled.clone(),
             include_computers: clipboard_sync_computers,
-            relay_to_computers: relay_to_computers.clone(),
             peers: peers.clone(),
             trust_store: trust_store.clone(),
             identity: identity.clone(),
             local_endpoint_id: endpoint_id,
             local_hostname: hostname.clone(),
-            local_device_type,
         });
-    let clipboard_sync_relay = clipboard_sync.clone();
 
     if let Some(tray) = tray.as_ref() {
         let allow_pairing_initial = allow_pairing_state.load(Ordering::Relaxed);
@@ -659,8 +652,6 @@ async fn run_daemon(
             state.port = port;
             state.clipboard_sync_enabled = settings.clipboard_sync_enabled;
             state.allow_pairing_requests = allow_pairing_initial;
-            state.relay_to_computers = settings.relay_to_computers;
-            state.advertise_as_tablet = settings.advertise_as_tablet;
         });
     }
 
@@ -781,8 +772,6 @@ async fn run_daemon(
         let pairing_mode_cmd = pairing_mode_state.clone();
         let active_pairing_cmd = active_pairing.clone();
         let active_qr_cmd = active_qr_window.clone();
-        let relay_enabled = relay_to_computers.clone();
-        let tablet_enabled = advertise_as_tablet.clone();
         let identity_cmd = identity.clone();
         let trust_cmd = trust_store.clone();
         let ep_info_cmd = local_endpoint_info.clone();
@@ -863,51 +852,6 @@ async fn run_daemon(
                             tray.update(|state| state.clipboard_sync_enabled = next);
                         }
                     }
-                    TrayCommand::ToggleRelayToComputers => {
-                        let next = !relay_enabled.load(Ordering::Relaxed);
-                        relay_enabled.store(next, Ordering::Relaxed);
-                        settings_cmd.relay_to_computers = next;
-                        if let Err(e) = settings_cmd.save(&settings_path_cmd) {
-                            tracing::warn!(
-                                "failed to save settings to {}: {e}",
-                                settings_path_cmd.display()
-                            );
-                        }
-                        tracing::info!(
-                            "relay phone sync to Mac {}",
-                            if next { "enabled" } else { "disabled" }
-                        );
-                        if let Some(tray) = tray_handle.as_ref() {
-                            tray.update(|state| state.relay_to_computers = next);
-                        }
-                    }
-                    TrayCommand::ToggleAdvertiseAsTablet => {
-                        let next = !tablet_enabled.load(Ordering::Relaxed);
-                        tablet_enabled.store(next, Ordering::Relaxed);
-                        settings_cmd.advertise_as_tablet = next;
-                        if let Err(e) = settings_cmd.save(&settings_path_cmd) {
-                            tracing::warn!(
-                                "failed to save settings to {}: {e}",
-                                settings_path_cmd.display()
-                            );
-                        }
-                        tracing::info!(
-                            "advertise as tablet {} (restart QuickDrop to apply)",
-                            if next { "enabled" } else { "disabled" }
-                        );
-                        notify::try_show_status_notification(
-                            "QuickDrop setting saved",
-                            if next {
-                                "Tablet mode enabled"
-                            } else {
-                                "Computer mode enabled"
-                            },
-                            "Restart QuickDrop to apply the new device type",
-                        );
-                        if let Some(tray) = tray_handle.as_ref() {
-                            tray.update(|state| state.advertise_as_tablet = next);
-                        }
-                    }
                     TrayCommand::SendFile {
                         endpoint_id: target_id,
                         path,
@@ -977,7 +921,6 @@ async fn run_daemon(
                 let (stream, remote) = accepted?;
                 tracing::info!("inbound connection from {remote}");
                 let clipboard_manager = clipboard_manager.clone();
-                let clipboard_sync_relay = clipboard_sync_relay.clone();
                 let identity = identity.clone();
                 let trust_store = trust_store.clone();
                 let notification_dedup = notification_dedup.clone();
@@ -1001,13 +944,7 @@ async fn run_daemon(
                 };
                 tokio::spawn(async move {
                     match protocol::handle_connection(stream, identity, trust_store, session_cfg).await {
-                        Ok(Some(IncomingEvent::ClipboardText {
-                            text,
-                            sender_name,
-                            sender_fingerprint,
-                            sender_device_type,
-                            is_clipboard_sync,
-                        })) => {
+                        Ok(Some(IncomingEvent::ClipboardText { text, sender_name })) => {
                             tracing::info!(
                                 "incoming clipboard/text from {sender_name} ({} bytes)",
                                 text.len()
@@ -1016,15 +953,6 @@ async fn run_daemon(
                                 tracing::warn!("failed to apply remote clipboard text: {e:#}");
                             } else {
                                 notify::try_show_clipboard_notification(&text, Some(&sender_name));
-                            }
-                            if is_clipboard_sync {
-                                clipboard_sync_relay
-                                    .relay_remote_clipboard_to_computers(
-                                        text,
-                                        sender_device_type,
-                                        sender_fingerprint.as_deref(),
-                                    )
-                                    .await;
                             }
                         }
                         Ok(Some(IncomingEvent::Url { url, sender_name })) => {
@@ -1055,12 +983,7 @@ async fn run_daemon(
                                 "Password copied to clipboard",
                             );
                         }
-                        Ok(Some(IncomingEvent::Notification {
-                            metadata,
-                            sender_name,
-                            sender_fingerprint,
-                            sender_device_type,
-                        })) => {
+                        Ok(Some(IncomingEvent::Notification { metadata, sender_name })) => {
                             let formatted =
                                 notify::format_mirrored_notification(&metadata, Some(&sender_name));
                             let should_show = notification_dedup
@@ -1075,13 +998,6 @@ async fn run_daemon(
                                     formatted.title
                                 );
                                 notify::try_show_phone_notification(&formatted);
-                                clipboard_sync_relay
-                                    .relay_remote_notification_to_computers(
-                                        metadata,
-                                        sender_device_type,
-                                        sender_fingerprint.as_deref(),
-                                    )
-                                    .await;
                             } else {
                                 tracing::debug!(
                                     "suppressed duplicate notification ({})",
@@ -1239,7 +1155,6 @@ fn main() -> Result<()> {
             settings::Settings::default()
         }
     };
-    let local_device_type = settings.local_device_type();
     let identity = Arc::new(identity::IdentityManager::load_or_create(
         &data_dir.join("identity.bin"),
     )?);
@@ -1256,7 +1171,6 @@ fn main() -> Result<()> {
             opts.pair_use_case,
             endpoint_id,
             hostname,
-            local_device_type,
             identity,
             trust_store,
         ));
@@ -1268,7 +1182,6 @@ fn main() -> Result<()> {
             opts.target,
             endpoint_id,
             hostname,
-            local_device_type,
             identity,
             trust_store,
         ));
@@ -1280,7 +1193,6 @@ fn main() -> Result<()> {
             opts.target,
             endpoint_id,
             hostname,
-            local_device_type,
             identity,
             trust_store,
         ));
@@ -1300,8 +1212,6 @@ fn main() -> Result<()> {
             }),
         PairingMode::Disabled
     );
-    let relay_initial = settings.relay_to_computers;
-    let tablet_initial = settings.advertise_as_tablet;
     let ctx = DaemonContext {
         settings,
         settings_path,
@@ -1322,8 +1232,6 @@ fn main() -> Result<()> {
         peers: Vec::new(),
         clipboard_sync_enabled: clipboard_sync_enabled_initial,
         allow_pairing_requests: allow_pairing_initial,
-        relay_to_computers: relay_initial,
-        advertise_as_tablet: tablet_initial,
         pending_consent: None,
     };
 

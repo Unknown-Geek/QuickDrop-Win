@@ -22,8 +22,6 @@ A lightweight, native Rust Windows daemon and system tray app that speaks Google
 | QR pairing (`clipboard_sync` / `notification_sync`) | Working | Enabled by default with a native Win32 QR popup (one active session, 2-min timeout); terminal fallback with `--no-tray` / `--console` |
 | Notification mirroring (Android → Windows) | Working | Native Windows toast via `QuickDrop.Windows` AppUserModelID + deduplication |
 | Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + latest-value coalescing |
-| Optional Mac relay (`relay_to_computers`) | Opt-in / Off by default | Experimental: forwards phone notifications & `REMOTE_COPY` clipboard to trusted `Computer` peers |
-| Optional tablet mode (`advertise_as_tablet`) | Opt-in / Off by default | Experimental: lets unmodified macOS QuickDrop push clipboard updates to Windows |
 | Windows system tray UI | Working | Background menu with **Pair New Device...**, native PIN consent & QR dialogs, peer send submenu, and settings toggles |
 
 ---
@@ -57,16 +55,11 @@ On first run, Windows Defender Firewall will prompt for network access. Allow **
 - **Pair New Device...** — ensures pairing requests are enabled and shows instructions for triggering QR pairing from your phone (or trusting via a first file/text transfer)
 - **Clipboard Sync** — pauses/resumes clipboard sync and persists to `settings.json`
 - **Allow Pairing Requests** — on by default (`allow_pairing_requests: true`); toggle off on untrusted public networks
-- **Advanced (Mac)**
-  - **Relay Phone Sync to Mac** (`relay_to_computers`, **off by default**)
-  - **Advertise as Tablet (restart required)** (`advertise_as_tablet`, **off by default**)
 - **Send File...** — native Windows file picker for any discovered peer
 - **Open Downloads Folder** — opens `%USERPROFILE%\Downloads\QuickDrop`
 - **Quit**
 
 *(Incoming untrusted file/text transfers pop up a native approval dialog showing the 4-digit PIN with **Accept & Trust**, **Accept Once**, and **Decline**. Incoming QR pairing requests pop up a crisp black-and-white QR window with the device name, requested permission, 4-digit PIN, and **Cancel** — capped at one active session with a 2-minute timeout.)*
-
-> **Note for Mac users:** Android's QuickDrop app pairs with one computer at a time for notification and clipboard sync, and the official macOS QuickDrop app skips `DeviceType::Computer` targets when pushing clipboard updates. Both `relay_to_computers` and `advertise_as_tablet` stay **off by default** so shared Wi-Fi setups remain predictable; enable them only if you want Windows to bridge between your phone and Mac.
 
 ---
 
@@ -113,8 +106,6 @@ Default `settings.json`:
   "notification_sync_enabled": true,
   "auto_accept_trusted": true,
   "allow_pairing_requests": true,
-  "relay_to_computers": false,
-  "advertise_as_tablet": false,
   "download_dir": "C:\\Users\\<You>\\Downloads\\QuickDrop"
 }
 ```

@@ -16,8 +16,6 @@ pub struct TrayState {
     pub peers: Vec<(String, String)>,
     pub clipboard_sync_enabled: bool,
     pub allow_pairing_requests: bool,
-    pub relay_to_computers: bool,
-    pub advertise_as_tablet: bool,
     pub pending_consent: Option<TrayConsentInfo>,
 }
 
@@ -36,8 +34,6 @@ pub enum TrayCommand {
     PairNewDevice,
     ToggleAllowPairingRequests,
     ToggleClipboardSync,
-    ToggleRelayToComputers,
-    ToggleAdvertiseAsTablet,
     SendFile { endpoint_id: String, path: PathBuf },
     OpenDownloads,
     Quit,
@@ -141,8 +137,6 @@ pub fn run_tray_loop(
     const ID_PAIR_NEW_DEVICE: &str = "pair_new_device";
     const ID_ALLOW_PAIRING_TOGGLE: &str = "allow_pairing_toggle";
     const ID_CLIPBOARD_TOGGLE: &str = "clipboard_toggle";
-    const ID_RELAY_TOGGLE: &str = "relay_toggle";
-    const ID_TABLET_MODE_TOGGLE: &str = "tablet_mode_toggle";
     const ID_OPEN_DOWNLOADS: &str = "open_downloads";
     const ID_QUIT: &str = "quit";
     const ID_SEND_PREFIX: &str = "send:";
@@ -208,25 +202,6 @@ pub fn run_tray_loop(
         );
         let _ = menu.append(&allow_pairing_item);
 
-        let advanced_menu = Submenu::new("Advanced (Mac)", true);
-        let relay_item = CheckMenuItem::with_id(
-            ID_RELAY_TOGGLE,
-            "Relay Phone Sync to Mac",
-            true,
-            snapshot.relay_to_computers,
-            None,
-        );
-        let tablet_item = CheckMenuItem::with_id(
-            ID_TABLET_MODE_TOGGLE,
-            "Advertise as Tablet (restart required)",
-            true,
-            snapshot.advertise_as_tablet,
-            None,
-        );
-        let _ = advanced_menu.append(&relay_item);
-        let _ = advanced_menu.append(&tablet_item);
-        let _ = menu.append(&advanced_menu);
-
         let send_submenu = Submenu::new("Send File...", !snapshot.peers.is_empty());
         if snapshot.peers.is_empty() {
             let empty = MenuItem::new("No peers discovered yet", false, None);
@@ -278,10 +253,6 @@ pub fn run_tray_loop(
                 let _ = cmd_tx.send(TrayCommand::ToggleAllowPairingRequests);
             } else if id == ID_CLIPBOARD_TOGGLE {
                 let _ = cmd_tx.send(TrayCommand::ToggleClipboardSync);
-            } else if id == ID_RELAY_TOGGLE {
-                let _ = cmd_tx.send(TrayCommand::ToggleRelayToComputers);
-            } else if id == ID_TABLET_MODE_TOGGLE {
-                let _ = cmd_tx.send(TrayCommand::ToggleAdvertiseAsTablet);
             } else if id == ID_OPEN_DOWNLOADS {
                 let _ = cmd_tx.send(TrayCommand::OpenDownloads);
             } else if id == ID_QUIT {

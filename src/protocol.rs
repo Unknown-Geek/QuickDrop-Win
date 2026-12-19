@@ -26,7 +26,7 @@ use crate::endpoint_info::EndpointInfo;
 use crate::error::{CancellationReason, NearbyError};
 use crate::identity::IdentityManager;
 use crate::model::{
-    DeviceType, FileMetadata, PairingUseCase, RemoteDeviceInfo, TransferMetadata, TransferType,
+    FileMetadata, PairingUseCase, RemoteDeviceInfo, TransferMetadata, TransferType,
 };
 use crate::pairing::{self, ActivePairingGuard, PairingMode};
 use crate::proto::nearby_connections::{
@@ -88,9 +88,6 @@ pub enum IncomingEvent {
     ClipboardText {
         text: String,
         sender_name: String,
-        sender_fingerprint: Option<String>,
-        sender_device_type: DeviceType,
-        is_clipboard_sync: bool,
     },
     Url {
         url: String,
@@ -104,8 +101,6 @@ pub enum IncomingEvent {
     Notification {
         metadata: MirroredNotificationMetadata,
         sender_name: String,
-        sender_fingerprint: Option<String>,
-        sender_device_type: DeviceType,
     },
     PairingQrReady {
         session_id: u64,
@@ -418,11 +413,6 @@ async fn handle_incoming_text_or_url<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(Some(IncomingEvent::ClipboardText {
             text,
             sender_name: device_name.to_string(),
-            sender_fingerprint: peer_fingerprint_hex(session.peer_certificate()),
-            sender_device_type: device_info
-                .map(|d| d.device_type)
-                .unwrap_or(DeviceType::Unknown),
-            is_clipboard_sync: false,
         }))
     }
 }
@@ -761,8 +751,6 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Some(IncomingEvent::Notification {
         metadata,
         sender_name: device_name.to_string(),
-        sender_fingerprint: peer_fingerprint_hex(session.peer_certificate()),
-        sender_device_type: device.device_type,
     }))
 }
 
@@ -804,16 +792,9 @@ async fn handle_incoming_clipboard_sync<S: AsyncRead + AsyncWrite + Unpin>(
     let text = String::from_utf8(payload_bytes)
         .map_err(|_| NearbyError::protocol("incoming clipboard payload is not valid UTF-8"))?;
 
-    let sender_device_type = session
-        .remote_device_info()
-        .map(|d| d.device_type)
-        .unwrap_or(DeviceType::Unknown);
     Ok(Some(IncomingEvent::ClipboardText {
         text,
         sender_name: device_name.to_string(),
-        sender_fingerprint: peer_fp,
-        sender_device_type,
-        is_clipboard_sync: true,
     }))
 }
 
@@ -1242,71 +1223,6 @@ pub async fn send_clipboard_sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Relays a `MirroredNotificationMetadata` payload over TCP to a trusted peer.
-pub async fn send_notification_relay(
-    addr: SocketAddr,
-    local_endpoint_id: &[u8],
-    local_endpoint_info: &EndpointInfo,
-    identity: &IdentityManager,
-    trust_store: &TrustStore,
-    target_fingerprint: &str,
-    metadata: &MirroredNotificationMetadata,
-) -> Result<()> {
-    let stream = TcpStream::connect(addr).await?;
-    send_notification_relay_stream(
-        stream,
-        local_endpoint_id,
-        local_endpoint_info,
-        identity,
-        trust_store,
-        target_fingerprint,
-        metadata,
-    )
-    .await
-}
-
-/// Relays a `MirroredNotificationMetadata` payload over `stream` to a trusted peer.
-pub async fn send_notification_relay_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    local_endpoint_id: &[u8],
-    local_endpoint_info: &EndpointInfo,
-    identity: &IdentityManager,
-    trust_store: &TrustStore,
-    target_fingerprint: &str,
-    metadata: &MirroredNotificationMetadata,
-) -> Result<()> {
-    let mut outbound = OutboundSession::new(
-        stream,
-        ReceiverAuthenticationPolicy::TrustedReceiver {
-            fingerprint: target_fingerprint.to_string(),
-        },
-    );
-    outbound
-        .connect(
-            local_endpoint_id,
-            local_endpoint_info,
-            identity,
-            trust_store,
-            None,
-        )
-        .await?;
-    let intro = SharingFrame {
-        version: Some(sharing_frame::Version::V1 as i32),
-        v1: Some(SharingV1Frame {
-            r#type: Some(sharing_v1_frame::FrameType::Introduction as i32),
-            introduction: Some(IntroductionFrame {
-                mirrored_notification_metadata: Some(metadata.clone()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-    };
-    outbound.send_transfer_setup_frame(&intro).await?;
-    outbound.wait_for_transfer_response().await?;
-    let _ = outbound.send_disconnection().await;
-    Ok(())
-}
-
 /// Connects over TCP and initiates an outbound `PairingMetadata` setup request.
 pub async fn send_pairing_setup(
     addr: SocketAddr,
@@ -1433,6 +1349,7 @@ pub fn is_user_rejection(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DeviceType;
     use crate::proto::nearby_sharing::WifiCredentialsMetadata;
 
     fn endpoint(name: &str, device_type: DeviceType) -> EndpointInfo {

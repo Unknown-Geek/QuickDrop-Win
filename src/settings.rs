@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{NearbyError, Result};
-use crate::model::DeviceType;
 use crate::storage;
 use crate::transfer;
 
@@ -35,14 +34,6 @@ pub struct Settings {
     /// code shown on this screen.
     #[serde(default = "default_true")]
     pub allow_pairing_requests: bool,
-    /// Forward incoming phone/tablet notifications and `REMOTE_COPY` clipboard
-    /// updates to trusted `DeviceType::Computer` peers (off by default).
-    #[serde(default)]
-    pub relay_to_computers: bool,
-    /// Advertise this PC as `DeviceType::Tablet` instead of `Computer` so
-    /// unmodified macOS QuickDrop pushes clipboard updates here (off by default).
-    #[serde(default)]
-    pub advertise_as_tablet: bool,
     #[serde(default = "default_download_dir")]
     pub download_dir: PathBuf,
 }
@@ -55,22 +46,12 @@ impl Default for Settings {
             notification_sync_enabled: true,
             auto_accept_trusted: true,
             allow_pairing_requests: true,
-            relay_to_computers: false,
-            advertise_as_tablet: false,
             download_dir: default_download_dir(),
         }
     }
 }
 
 impl Settings {
-    pub fn local_device_type(&self) -> DeviceType {
-        if self.advertise_as_tablet {
-            DeviceType::Tablet
-        } else {
-            DeviceType::Computer
-        }
-    }
-
     pub fn default_path() -> PathBuf {
         storage::app_data_dir().join("settings.json")
     }
@@ -116,9 +97,6 @@ mod tests {
         assert!(loaded.notification_sync_enabled);
         assert!(loaded.auto_accept_trusted);
         assert!(loaded.allow_pairing_requests);
-        assert!(!loaded.relay_to_computers);
-        assert!(!loaded.advertise_as_tablet);
-        assert_eq!(loaded.local_device_type(), DeviceType::Computer);
     }
 
     #[test]
@@ -134,11 +112,8 @@ mod tests {
             notification_sync_enabled: true,
             auto_accept_trusted: false,
             allow_pairing_requests: false,
-            relay_to_computers: true,
-            advertise_as_tablet: true,
             download_dir: PathBuf::from(r"C:\Temp\QuickDrop"),
         };
-        assert_eq!(custom.local_device_type(), DeviceType::Tablet);
         custom.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), custom);
 
@@ -150,13 +125,38 @@ mod tests {
         assert!(partial.notification_sync_enabled);
         assert!(partial.auto_accept_trusted);
         assert!(partial.allow_pairing_requests);
-        assert!(!partial.relay_to_computers);
-        assert!(!partial.advertise_as_tablet);
 
         // Corrupt JSON returns Err and preserves existing file contents.
         std::fs::write(&path, b"{not json").unwrap();
         assert!(Settings::load(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_removed_relay_and_tablet_keys_are_ignored() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-settings-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        std::fs::write(
+            &path,
+            br#"{
+                "clipboard_sync_enabled": false,
+                "relay_to_computers": true,
+                "advertise_as_tablet": true,
+                "allow_pairing_requests": false
+            }"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert!(!loaded.clipboard_sync_enabled);
+        assert!(loaded.clipboard_sync_computers);
+        assert!(loaded.notification_sync_enabled);
+        assert!(loaded.auto_accept_trusted);
+        assert!(!loaded.allow_pairing_requests);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
