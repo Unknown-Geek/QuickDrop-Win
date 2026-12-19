@@ -22,6 +22,7 @@ OutputBaseFilename=QuickDrop-Setup
 SetupIconFile=..\assets\quickdrop.ico
 UninstallDisplayIcon={app}\quickdrop-win.exe
 LicenseFile=..\LICENSE
+InfoAfterFile=AFTER_INSTALL.txt
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -50,3 +51,4 @@ Name: "{userstartup}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir
 
 [Run]
 Filename: "{app}\quickdrop-win.exe"; Description: "{cm:LaunchProgram,QuickDrop}"; Flags: nowait postinstall skipifsilent
+

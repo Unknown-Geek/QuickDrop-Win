@@ -777,31 +777,11 @@ async fn run_daemon(
         let trust_cmd = trust_store.clone();
         let ep_info_cmd = local_endpoint_info.clone();
         let save_dir_cmd = save_dir.clone();
-        let hostname_cmd = hostname.clone();
         let mut settings_cmd = settings.clone();
         let settings_path_cmd = settings_path.clone();
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    TrayCommand::PairNewDevice => {
-                        allow_pairing_cmd.store(true, Ordering::Relaxed);
-                        if let Ok(mut mode) = pairing_mode_cmd.lock() {
-                            *mode = PairingMode::Any;
-                        }
-                        if !settings_cmd.allow_pairing_requests {
-                            settings_cmd.allow_pairing_requests = true;
-                            if let Err(e) = settings_cmd.save(&settings_path_cmd) {
-                                tracing::warn!(
-                                    "failed to save settings to {}: {e}",
-                                    settings_path_cmd.display()
-                                );
-                            }
-                        }
-                        if let Some(tray) = tray_handle.as_ref() {
-                            tray.update(|state| state.allow_pairing_requests = true);
-                        }
-                        ui_win::show_pair_instructions_dialog(&hostname_cmd);
-                    }
                     TrayCommand::ToggleAllowPairingRequests => {
                         let next = !allow_pairing_cmd.load(Ordering::Relaxed);
                         allow_pairing_cmd.store(next, Ordering::Relaxed);

@@ -1,5 +1,4 @@
-//! Native Win32 GUI dialogs for PIN-verified transfer consent and new-device
-//! onboarding instructions.
+//! Native Win32 GUI dialog for PIN-verified transfer consent.
 //!
 //! Built directly on `windows-sys` + GDI so release builds need no console
 //! window and no heavy webview runtime. The QR pairing popup lives in
@@ -21,34 +20,6 @@ fn wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
 }
-
-/// Shows the "Pair New Device..." instruction dialog using a native Win32
-/// message box.
-#[cfg(windows)]
-pub fn show_pair_instructions_dialog(hostname: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    };
-    let title = wide("QuickDrop — Pair New Device");
-    let body = wide(&format!(
-        "Inbound pairing requests are enabled.\n\n\
-         1. Open QuickDrop on your Android phone (or Mac) on the same Wi-Fi network.\n\
-         2. Tap \"{hostname}\" and start Notification Sync or Clipboard Sync pairing.\n\
-         3. A scannable QR code window will pop up here automatically — scan it with your phone.\n\n\
-         Tip: You can also send a file or text from your phone to approve and trust it with a 4-digit PIN."
-    ));
-    std::thread::spawn(move || unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            body.as_ptr(),
-            title.as_ptr(),
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
-        );
-    });
-}
-
-#[cfg(not(windows))]
-pub fn show_pair_instructions_dialog(_hostname: &str) {}
 
 /// Shows a native foreground Win32 approval dialog for an untrusted inbound
 /// file, text, URL, or Wi-Fi transfer with the 4-digit PIN and buttons for

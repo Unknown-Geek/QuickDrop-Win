@@ -31,7 +31,6 @@ pub struct TrayConsentInfo {
 /// User actions emitted by the tray menu back to the async coordinator.
 #[derive(Debug)]
 pub enum TrayCommand {
-    PairNewDevice,
     ToggleAllowPairingRequests,
     ToggleClipboardSync,
     SendFile { endpoint_id: String, path: PathBuf },
@@ -134,7 +133,6 @@ pub fn run_tray_loop(
 
     const WM_TRAY_REFRESH: u32 = WM_APP + 1;
 
-    const ID_PAIR_NEW_DEVICE: &str = "pair_new_device";
     const ID_ALLOW_PAIRING_TOGGLE: &str = "allow_pairing_toggle";
     const ID_CLIPBOARD_TOGGLE: &str = "clipboard_toggle";
     const ID_OPEN_DOWNLOADS: &str = "open_downloads";
@@ -180,9 +178,6 @@ pub fn run_tray_loop(
             let _ = menu.append(&desc);
             let _ = menu.append(&PredefinedMenuItem::separator());
         }
-
-        let pair_item = MenuItem::with_id(ID_PAIR_NEW_DEVICE, "Pair New Device...", true, None);
-        let _ = menu.append(&pair_item);
 
         let clipboard_item = CheckMenuItem::with_id(
             ID_CLIPBOARD_TOGGLE,
@@ -247,9 +242,7 @@ pub fn run_tray_loop(
     loop {
         while let Ok(event) = menu_events.try_recv() {
             let id = event.id.as_ref();
-            if id == ID_PAIR_NEW_DEVICE {
-                let _ = cmd_tx.send(TrayCommand::PairNewDevice);
-            } else if id == ID_ALLOW_PAIRING_TOGGLE {
+            if id == ID_ALLOW_PAIRING_TOGGLE {
                 let _ = cmd_tx.send(TrayCommand::ToggleAllowPairingRequests);
             } else if id == ID_CLIPBOARD_TOGGLE {
                 let _ = cmd_tx.send(TrayCommand::ToggleClipboardSync);

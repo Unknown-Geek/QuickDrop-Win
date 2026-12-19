@@ -22,7 +22,7 @@ A lightweight, native Rust Windows daemon and system tray app that speaks Google
 | QR pairing (`clipboard_sync` / `notification_sync`) | Working | Enabled by default with a native Win32 QR popup (one active session, 2-min timeout); terminal fallback with `--no-tray` / `--console` |
 | Notification mirroring (Android → Windows) | Working | Native Windows toast via `QuickDrop.Windows` AppUserModelID + deduplication |
 | Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + latest-value coalescing |
-| Windows system tray UI | Working | Background menu with **Pair New Device...**, native PIN consent & QR dialogs, peer send submenu, and settings toggles |
+| Windows system tray UI | Working | Background menu with native PIN consent & QR dialogs, peer send submenu, and settings toggles |
 
 ---
 
@@ -36,6 +36,13 @@ A lightweight, native Rust Windows daemon and system tray app that speaks Google
    ```
 3. Run **`QuickDrop-Setup.exe`** (installs per-user to `%LOCALAPPDATA%\Programs\QuickDrop` with no admin prompt, creates the Start Menu shortcut with `AppUserModelID = QuickDrop.Windows`, and optionally adds Desktop / Start-with-Windows shortcuts). If using the portable **`quickdrop-win-portable.exe`**, move it to a permanent folder before launching it so the Start Menu shortcut it registers points to the final location.
 4. Launch **QuickDrop** — it runs quietly in the Windows system tray with no console window and ensures a per-user Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\QuickDrop.lnk`) exists so toast notifications display as **QuickDrop**.
+
+### Pair your phone
+
+1. Keep your Android phone and Windows PC on the same Wi-Fi network.
+2. Open QuickDrop on your phone, tap your PC's name, and start **Notification Sync** or **Clipboard Sync** pairing.
+3. A scannable QR code window pops up automatically on Windows (one active session, 2-minute timeout) — scan it with your phone to complete pairing.
+4. *(Alternative for transfers)* Send a file or text from your phone and click **Accept & Trust** after verifying the 4-digit PIN.
 
 ### Windows Defender SmartScreen warning
 
@@ -52,7 +59,6 @@ On first run, Windows Defender Firewall will prompt for network access. Allow **
 *(Live Windows taskbar capture will be added here in an upcoming update; right-clicking the QuickDrop droplet icon opens the menu below.)*
 
 - **Status** — listening port & discovered peer count
-- **Pair New Device...** — ensures pairing requests are enabled and shows instructions for triggering QR pairing from your phone (or trusting via a first file/text transfer)
 - **Clipboard Sync** — pauses/resumes clipboard sync and persists to `settings.json`
 - **Allow Pairing Requests** — on by default (`allow_pairing_requests: true`); toggle off on untrusted public networks
 - **Send File...** — native Windows file picker for any discovered peer
