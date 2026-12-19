@@ -19,6 +19,10 @@ use tokio::net::TcpStream;
 /// hostile or desynchronized peer.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
+/// Decoded events from a peer. The variants are constructed by the protocol
+/// decoder ported in TODO(step 3); until then only the coordinator matches on
+/// them, so allow the expected dead-code warning.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub enum IncomingEvent {
     ClipboardText(String),
@@ -97,7 +101,7 @@ mod tests {
         client.shutdown().await.unwrap();
 
         let decoded = read_frame(&mut server).await.unwrap();
-        assert_eq!(decoded, payload);
+        assert_eq!(decoded, payload.as_slice());
     }
 
     #[tokio::test]
