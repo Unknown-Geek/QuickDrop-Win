@@ -13,6 +13,7 @@ mod frame;
 mod identity;
 mod mdns;
 mod model;
+mod nearby_connection;
 mod notify;
 mod pairing;
 mod proto;
@@ -47,6 +48,15 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| EnvFilter::new("quickdrop_win=debug,info")),
         )
         .init();
+
+    let data_dir = storage::app_data_dir();
+    let identity = Arc::new(identity::IdentityManager::load_or_create(
+        &data_dir.join("identity.bin"),
+    )?);
+    let trust_store = Arc::new(trust::TrustStore::load(
+        &data_dir.join("trusted_devices.bin"),
+    )?);
+    tracing::info!("loaded device identity {}", identity.key_id_hex());
 
     // Bind the TCP listener on an ephemeral port; the actual port is
     // advertised over mDNS once known.
@@ -104,8 +114,10 @@ async fn main() -> Result<()> {
                 let (stream, remote) = accepted?;
                 tracing::info!("inbound connection from {remote}");
                 let clipboard_manager = clipboard_manager.clone();
+                let identity = identity.clone();
+                let trust_store = trust_store.clone();
                 tokio::spawn(async move {
-                    match protocol::handle_connection(stream).await {
+                    match protocol::handle_connection(stream, identity, trust_store).await {
                         Ok(Some(protocol::IncomingEvent::ClipboardText(text))) => {
                             // Safety precaution: log first, act once decoding is verified.
                             tracing::info!("incoming clipboard text: {text:?}");

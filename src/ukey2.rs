@@ -126,12 +126,13 @@ impl ClientHandshake {
         &self.finish_raw
     }
 
-    /// Process the server's `SERVER_INIT` message (raw frame bytes) and derive
-    /// the session keys for the client role.
+    /// Process the server's `SERVER_INIT` message (raw frame bytes), returning
+    /// the derived session keys and the pre-committed `CLIENT_FINISH` frame
+    /// bytes to send back to the server.
     pub fn process_server_init(
         self,
         raw: &[u8],
-    ) -> std::result::Result<SessionKeys, UkeyAlertError> {
+    ) -> std::result::Result<(SessionKeys, Vec<u8>), UkeyAlertError> {
         let msg = Ukey2Message::decode(raw).map_err(|_| {
             UkeyAlertError::new(AlertType::BadMessage, "server init is not a Ukey2Message")
         })?;
@@ -183,7 +184,8 @@ impl ClientHandshake {
             .ephemeral
             .diffie_hellman(&server_key)
             .map_err(|_| UkeyAlertError::new(AlertType::BadPublicKey, "ECDH failed"))?;
-        Ok(derive_session_keys(&shared, &self.init_raw, raw, false))
+        let keys = derive_session_keys(&shared, &self.init_raw, raw, false);
+        Ok((keys, self.finish_raw))
     }
 }
 
