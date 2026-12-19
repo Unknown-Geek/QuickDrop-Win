@@ -18,7 +18,7 @@ An unofficial Windows port of [QuickDrop](https://github.com/leonboe1/QuickDrop)
 2. Keep your phone and PC on the same Wi-Fi network, open **QuickDrop for Android**, tap your PC, and start **Notification Sync** or **Clipboard Sync** pairing.
 3. Scan the QR code that pops up on Windows *(or send a file/text first and click **Accept & Trust** after checking the 4-digit PIN)*.
 
-Technical details, CLI flags, `settings.json`, SHA-256 verification, and build instructions are in **[TECHNICAL.md](TECHNICAL.md)**.
+Technical details, CLI flags, `settings.json`, SHA-256 verification, and build instructions are in **[TECHNICAL.md](TECHNICAL.md)**. See **[CODE_SIGNING.md](CODE_SIGNING.md)** for our code signing policy (SignPath Foundation application pending) and privacy policy.
 
 ## License & Disclaimer
 
