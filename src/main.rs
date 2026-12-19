@@ -1,9 +1,7 @@
 //! QuickDrop for Windows — async coordinator.
 //!
-//! Ties together mDNS discovery, the TCP listener, clipboard watching and
-//! toast notifications. The Quick Share handshake and QuickDrop packet types
-//! are stubbed in [`protocol`] until they are ported from
-//! `leonboe1/QuickDrop`.
+//! Ties together mDNS discovery, the TCP listener, encrypted Quick Share
+//! session handshakes, clipboard watching, and toast notifications.
 
 mod clipboard;
 mod crypto;
@@ -23,22 +21,13 @@ mod storage;
 mod trust;
 mod ukey2;
 
-use anyhow::Result;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+use anyhow::Result;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tracing_subscriber::EnvFilter;
-
-/// Placeholder for the base64 `EndpointInfo` protobuf.
-///
-/// TODO(step 1): replace with the exact encoding implemented in
-/// `leonboe1/QuickDrop/NearbyShare`.
-const ENDPOINT_INFO_B64: &str = "REPLACE_WITH_ENDPOINT_INFO_B64";
-
-/// Advertised device name on the LAN.
-const INSTANCE_NAME: &str = "WindowsPC";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -56,7 +45,14 @@ async fn main() -> Result<()> {
     let trust_store = Arc::new(trust::TrustStore::load(
         &data_dir.join("trusted_devices.bin"),
     )?);
-    tracing::info!("loaded device identity {}", identity.key_id_hex());
+    let endpoint_id = mdns::load_or_create_endpoint_id(&data_dir.join("endpoint_id.txt"))?;
+    let hostname = mdns::local_hostname();
+    let local_endpoint_info =
+        endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
+    tracing::info!(
+        "loaded device identity {} (hostname={hostname:?})",
+        identity.key_id_hex()
+    );
 
     // Bind the TCP listener on an ephemeral port; the actual port is
     // advertised over mDNS once known.
@@ -64,28 +60,59 @@ async fn main() -> Result<()> {
     let port = listener.local_addr()?.port();
     tracing::info!("QuickDrop Windows daemon listening on TCP port {port}");
 
-    let peers: Arc<RwLock<HashMap<String, SocketAddr>>> = Arc::new(RwLock::new(HashMap::new()));
+    let peers: Arc<RwLock<mdns::PeerRegistry>> = Arc::new(RwLock::new(mdns::PeerRegistry::new()));
     let clipboard_manager = clipboard::ClipboardManager::new();
 
     let (peer_tx, mut peer_rx) = mpsc::channel(32);
     let (clipboard_tx, mut clipboard_rx) = mpsc::channel::<String>(32);
 
     // Advertise ourselves and browse for other Quick Share devices.
-    let _mdns = mdns::start_mdns(INSTANCE_NAME, port, ENDPOINT_INFO_B64, peer_tx)?;
-    tracing::info!(
-        "mDNS advertising {} on {}",
-        INSTANCE_NAME,
-        mdns::SERVICE_TYPE
-    );
+    let mdns_config = mdns::MdnsConfig {
+        endpoint_id,
+        hostname,
+        endpoint_info: local_endpoint_info,
+        key_fingerprint: identity.key_id_hex(),
+        capabilities: mdns::default_capabilities(),
+        port,
+    };
+    let _mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
 
     // Watch the local clipboard for changes.
     clipboard_manager.spawn_watcher(clipboard_tx);
 
-    // Track discovered peers.
+    // Track discovered peers and prune offline entries on ServiceRemoved.
     let peers_writer = peers.clone();
     tokio::spawn(async move {
-        while let Some(peer) = peer_rx.recv().await {
-            peers_writer.write().await.insert(peer.name, peer.addr);
+        while let Some(event) = peer_rx.recv().await {
+            match event {
+                mdns::PeerEvent::Discovered(peer) => {
+                    tracing::info!(
+                        "discovered peer: {} (id={}) type={:?} addr={} quickdrop={} kid={:?} nsync={} cliprecv={}",
+                        peer.info.display_name(),
+                        peer.endpoint_id,
+                        peer.info.device_type,
+                        peer.addr,
+                        peer.info.is_quickdrop_peer,
+                        peer.info.key_fingerprint,
+                        peer.info.supports_notification_sync,
+                        peer.info.supports_clipboard_receive,
+                    );
+                    peers_writer.write().await.upsert(peer);
+                }
+                mdns::PeerEvent::Removed { fullname } => {
+                    if let Some(removed) = peers_writer.write().await.remove_by_fullname(&fullname)
+                    {
+                        tracing::info!(
+                            "pruned offline peer: {} (id={}, addr={})",
+                            removed.info.display_name(),
+                            removed.endpoint_id,
+                            removed.addr
+                        );
+                    } else {
+                        tracing::debug!("ignoring mDNS removal for untracked service {fullname}");
+                    }
+                }
+            }
         }
     });
 
@@ -93,7 +120,7 @@ async fn main() -> Result<()> {
     let peers_reader = peers.clone();
     tokio::spawn(async move {
         while let Some(text) = clipboard_rx.recv().await {
-            let targets: Vec<SocketAddr> = peers_reader.read().await.values().copied().collect();
+            let targets: Vec<SocketAddr> = peers_reader.read().await.addresses();
             if targets.is_empty() {
                 tracing::debug!("clipboard changed but no peers are known yet");
                 continue;

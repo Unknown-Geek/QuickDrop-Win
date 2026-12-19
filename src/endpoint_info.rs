@@ -4,7 +4,7 @@
 //!
 //! Mirrors `EndpointInfo` in QuickDrop's `DataModel.swift`.
 
-use crate::crypto::random_bytes;
+use crate::crypto::{random_bytes, url_safe_base64_decode, url_safe_base64_encode};
 use crate::model::DeviceType;
 
 pub const MAX_NAME_CHARS: usize = 32;
@@ -105,6 +105,18 @@ impl EndpointInfo {
         }
         out
     }
+
+    /// Serializes and encodes this `EndpointInfo` for the mDNS `n` TXT record
+    /// (URL-safe base64 without padding, matching `NearbyConnectionManager.swift`).
+    pub fn to_txt_value(&self) -> String {
+        url_safe_base64_encode(&self.serialize())
+    }
+
+    /// Decodes an `EndpointInfo` from the mDNS `n` TXT record value.
+    pub fn from_txt_value(value: &str) -> Option<Self> {
+        let raw = url_safe_base64_decode(value)?;
+        Self::parse(&raw)
+    }
 }
 
 pub fn sanitize_name(name: &str) -> String {
@@ -196,5 +208,21 @@ mod tests {
         data.extend_from_slice(&[99, 200, 1, 2, 0xaa, 0xbb]);
         let parsed = EndpointInfo::parse(&data).unwrap();
         assert!(parsed.qr_code_data.is_none());
+    }
+
+    #[test]
+    fn txt_value_url_safe_base64_round_trip() {
+        let info = EndpointInfo::new("Shravan's PC", DeviceType::Computer);
+        let encoded = info.to_txt_value();
+        assert!(!encoded.contains('='));
+        assert!(!encoded.contains('+'));
+        assert!(!encoded.contains('/'));
+
+        let decoded = EndpointInfo::from_txt_value(&encoded).unwrap();
+        assert_eq!(decoded.name.as_deref(), Some("Shravan's PC"));
+        assert_eq!(decoded.device_type, DeviceType::Computer);
+        assert!(decoded.qr_code_data.is_none());
+
+        assert!(EndpointInfo::from_txt_value("AA").is_none());
     }
 }

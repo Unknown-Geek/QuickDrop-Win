@@ -1,49 +1,367 @@
 //! Quick Share LAN discovery over mDNS.
 //!
-//! Advertises this Windows PC on the Google Quick Share service type and
-//! reports discovered peers (macOS / Android / other Windows devices) to the
-//! coordinator. The `n` TXT record carries a base64-encoded `EndpointInfo`
-//! protobuf; the placeholder must be replaced with the real encoding ported
-//! from `leonboe1/QuickDrop`.
+//! Mirrors `NearbyConnectionManager.swift` from `leonboe1/QuickDrop`:
+//!
+//! * Service type: `_FC9F5ED42C8A._tcp.local.`
+//! * Instance name: URL-safe base64 (no padding) of 10 bytes:
+//!   `[0x23, endpoint_id[0..4], 0xFC, 0x9F, 0x5E, 0x00, 0x00]`
+//! * TXT records:
+//!   - `n`: URL-safe base64 (no padding) of serialized [`EndpointInfo`]
+//!   - `qd_kid`: lowercase hex 6-byte public key fingerprint
+//!   - `qd_caps`: comma-separated capabilities (`nsync1`, `cliprecv1`)
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 
 use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use rand::Rng;
 use tokio::sync::mpsc::Sender;
+
+use crate::crypto::{url_safe_base64_decode, url_safe_base64_encode};
+use crate::endpoint_info::EndpointInfo;
+use crate::model::{normalize_fingerprint, DeviceType, RemoteDeviceInfo};
+use crate::storage;
 
 /// Google Quick Share mDNS service type.
 pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
 
-#[derive(Debug, Clone)]
+/// Quick Share PCP byte in the mDNS instance name.
+const PCP_BYTE: u8 = 0x23;
+/// Quick Share service ID hash in the mDNS instance name.
+const SERVICE_ID_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
+/// 62-character alphabet used for random 4-byte endpoint IDs.
+const ENDPOINT_ID_ALPHABET: &[u8] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// mDNS TXT record keys matching `NearbyConnectionManager.swift`.
+pub const TXT_ENDPOINT_INFO: &str = "n";
+pub const TXT_QUICKDROP_CAPS: &str = "qd_caps";
+pub const TXT_QUICKDROP_KEY_FINGERPRINT: &str = "qd_kid";
+
+/// QuickDrop capability tokens carried in `qd_caps`.
+pub const CAP_NOTIFICATION_SYNC: &str = "nsync1";
+pub const CAP_CLIPBOARD_RECEIVE: &str = "cliprecv1";
+
+/// Fallback display name when a peer omits its name or sends invalid data.
+const UNNAMED_PEER_FALLBACK: &str = "AndroidDevice";
+
+/// Parsed peer entry produced by mDNS browsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerDevice {
-    pub name: String,
+    pub endpoint_id: String,
+    pub fullname: String,
     pub addr: SocketAddr,
+    pub info: RemoteDeviceInfo,
+}
+
+/// Discovery events forwarded from the mDNS background thread to `main.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerEvent {
+    Discovered(PeerDevice),
+    Removed { fullname: String },
+}
+
+/// Active peer registry keyed by endpoint ID, matching Swift's
+/// `foundServices` semantics (including ignoring delayed removals for a
+/// superseded service fullname).
+#[derive(Debug, Default)]
+pub struct PeerRegistry {
+    peers: HashMap<String, PeerDevice>,
+}
+
+#[allow(dead_code)] // Lookup helpers are used by outbound sync in Step 5.
+impl PeerRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces a peer keyed by its 4-character endpoint ID.
+    pub fn upsert(&mut self, peer: PeerDevice) -> Option<PeerDevice> {
+        self.peers.insert(peer.endpoint_id.clone(), peer)
+    }
+
+    /// Removes the peer matching `fullname`, ignoring stale removals whose
+    /// fullname no longer matches the active record.
+    pub fn remove_by_fullname(&mut self, fullname: &str) -> Option<PeerDevice> {
+        let key = self
+            .peers
+            .iter()
+            .find(|(_, peer)| peer.fullname == fullname)
+            .map(|(endpoint_id, _)| endpoint_id.clone())?;
+        self.peers.remove(&key)
+    }
+
+    pub fn get(&self, endpoint_id: &str) -> Option<&PeerDevice> {
+        self.peers.get(endpoint_id)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &PeerDevice> {
+        self.peers.values()
+    }
+
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        self.peers.values().map(|peer| peer.addr).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    pub fn find_by_key_fingerprint(&self, fingerprint: &str) -> Option<&PeerDevice> {
+        let normalized = normalize_fingerprint(Some(fingerprint))?;
+        self.peers
+            .values()
+            .find(|peer| peer.info.key_fingerprint.as_deref() == Some(normalized.as_str()))
+    }
+}
+
+/// Configuration for advertising this PC over mDNS.
+#[derive(Debug, Clone)]
+pub struct MdnsConfig {
+    pub endpoint_id: [u8; 4],
+    pub hostname: String,
+    pub endpoint_info: EndpointInfo,
+    pub key_fingerprint: String,
+    pub capabilities: Vec<&'static str>,
+    pub port: u16,
+}
+
+/// Returns the default QuickDrop capability tokens advertised on desktop.
+pub fn default_capabilities() -> Vec<&'static str> {
+    vec![CAP_NOTIFICATION_SYNC, CAP_CLIPBOARD_RECEIVE]
+}
+
+/// Reads the local machine hostname (`COMPUTERNAME` on Windows, falling back
+/// to `HOSTNAME` and finally `"Windows-PC"`).
+pub fn local_hostname() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Windows-PC".to_string()
+}
+
+/// Converts a hostname into a valid single DNS label (RFC 1123 subset).
+pub fn sanitize_dns_label(hostname: &str) -> String {
+    let mut out = String::with_capacity(hostname.len().min(63));
+    for ch in hostname.trim().chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch);
+        } else if ch == ' ' || ch == '_' {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "windows-pc".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Generates a random 4-character ASCII alphanumeric endpoint ID.
+pub fn generate_endpoint_id() -> [u8; 4] {
+    let mut rng = rand::thread_rng();
+    let mut id = [0u8; 4];
+    for slot in &mut id {
+        let idx = rng.gen_range(0..ENDPOINT_ID_ALPHABET.len());
+        *slot = ENDPOINT_ID_ALPHABET[idx];
+    }
+    id
+}
+
+/// Loads the persisted 4-byte endpoint ID from `path`, or generates and saves
+/// a new one when the file does not exist or is invalid.
+pub fn load_or_create_endpoint_id(path: &Path) -> Result<[u8; 4]> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        let trimmed = raw.trim().as_bytes();
+        if trimmed.len() == 4 && trimmed.iter().all(|b| b.is_ascii_alphanumeric()) {
+            let mut id = [0u8; 4];
+            id.copy_from_slice(trimmed);
+            return Ok(id);
+        }
+    }
+    let id = generate_endpoint_id();
+    storage::write_atomic(path, &id)
+        .map_err(|e| anyhow::anyhow!("failed to persist endpoint ID: {e}"))?;
+    Ok(id)
+}
+
+/// Encodes the 10-byte Quick Share mDNS instance name:
+/// `[0x23, endpoint_id[0..4], 0xFC, 0x9F, 0x5E, 0x00, 0x00]` in URL-safe
+/// base64 without padding.
+pub fn encode_instance_name(endpoint_id: &[u8; 4]) -> String {
+    let bytes = [
+        PCP_BYTE,
+        endpoint_id[0],
+        endpoint_id[1],
+        endpoint_id[2],
+        endpoint_id[3],
+        SERVICE_ID_HASH[0],
+        SERVICE_ID_HASH[1],
+        SERVICE_ID_HASH[2],
+        0,
+        0,
+    ];
+    url_safe_base64_encode(&bytes)
+}
+
+/// Decodes a Quick Share mDNS instance name and returns its 4-character ASCII
+/// endpoint ID if valid.
+pub fn decode_instance_name(service_name: &str) -> Option<String> {
+    let raw = url_safe_base64_decode(service_name)?;
+    if raw.len() < 10 {
+        return None;
+    }
+    if raw[0] != PCP_BYTE || raw[5..8] != SERVICE_ID_HASH {
+        return None;
+    }
+    let endpoint_id = std::str::from_utf8(&raw[1..5]).ok()?;
+    if !endpoint_id.is_ascii() {
+        return None;
+    }
+    Some(endpoint_id.to_string())
+}
+
+/// Extracts the service instance label from a full mDNS service name such as
+/// `<instance>._FC9F5ED42C8A._tcp.local.`.
+pub fn service_instance_label(fullname: &str) -> &str {
+    let suffix = format!(".{SERVICE_TYPE}");
+    if let Some(stripped) = fullname.strip_suffix(&suffix) {
+        return stripped;
+    }
+    let no_local_suffix = format!(".{}", SERVICE_TYPE.trim_end_matches("local."));
+    if let Some(stripped) = fullname.strip_suffix(&no_local_suffix) {
+        return stripped;
+    }
+    fullname.split('.').next().unwrap_or(fullname)
+}
+
+/// Builds the TXT record map matching `NearbyConnectionManager.initMDNS`.
+pub fn build_txt_properties(config: &MdnsConfig) -> HashMap<String, String> {
+    let mut properties = HashMap::new();
+    properties.insert(
+        TXT_ENDPOINT_INFO.to_string(),
+        config.endpoint_info.to_txt_value(),
+    );
+    if let Some(fp) = normalize_fingerprint(Some(config.key_fingerprint.as_str())) {
+        properties.insert(TXT_QUICKDROP_KEY_FINGERPRINT.to_string(), fp);
+    }
+    if !config.capabilities.is_empty() {
+        properties.insert(
+            TXT_QUICKDROP_CAPS.to_string(),
+            config.capabilities.join(","),
+        );
+    }
+    properties
+}
+
+/// Parses TXT records from a discovered service into [`RemoteDeviceInfo`].
+/// Returns `None` if the required `n` record is absent or not valid base64.
+pub fn parse_peer_info(
+    endpoint_id: &str,
+    endpoint_info_txt: Option<&str>,
+    key_fingerprint_txt: Option<&str>,
+    capabilities_txt: Option<&str>,
+) -> Option<RemoteDeviceInfo> {
+    let raw_n = endpoint_info_txt?;
+    let raw_bytes = url_safe_base64_decode(raw_n)?;
+    let parsed_endpoint = EndpointInfo::parse(&raw_bytes);
+
+    let key_fingerprint = normalize_fingerprint(key_fingerprint_txt);
+    let is_quickdrop_peer = key_fingerprint.is_some();
+
+    let mut supports_notification_sync = false;
+    let mut supports_clipboard_receive = false;
+    if let Some(caps) = capabilities_txt {
+        for token in caps.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token {
+                CAP_NOTIFICATION_SYNC => supports_notification_sync = true,
+                CAP_CLIPBOARD_RECEIVE => supports_clipboard_receive = true,
+                _ => {}
+            }
+        }
+    }
+
+    let (name, device_type, qr_code_data) = match parsed_endpoint {
+        Some(ep) => {
+            let clean_name = ep
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(UNNAMED_PEER_FALLBACK)
+                .to_string();
+            (clean_name, ep.device_type, ep.qr_code_data)
+        }
+        None => (UNNAMED_PEER_FALLBACK.to_string(), DeviceType::Unknown, None),
+    };
+
+    Some(RemoteDeviceInfo {
+        name: Some(name),
+        device_type,
+        qr_code_data,
+        is_quickdrop_peer,
+        id: Some(endpoint_id.to_string()),
+        key_fingerprint,
+        supports_notification_sync,
+        supports_clipboard_receive,
+    })
+}
+
+/// Picks the preferred non-loopback address (IPv4 first, then non-link-local
+/// IPv6, then any remaining non-loopback IPv6), matching
+/// `NearbyBonjourServiceResolver.swift`.
+pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
+    let mut candidates: Vec<IpAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|ip| !ip.is_loopback())
+        .collect();
+    candidates.sort_by_key(|ip| {
+        let is_ipv6 = !ip.is_ipv4();
+        let is_link_local = match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        (is_ipv6, is_link_local, ip.to_string())
+    });
+    candidates.into_iter().next()
 }
 
 /// Starts advertising and browsing for Quick Share peers.
 ///
-/// `endpoint_info_b64` should be the base64 `EndpointInfo` protobuf expected
-/// in the `n` TXT record. The returned [`ServiceDaemon`] must be kept alive for
-/// as long as discovery should run.
-pub fn start_mdns(
-    instance_name: &str,
-    port: u16,
-    endpoint_info_b64: &str,
-    peer_tx: Sender<PeerDevice>,
-) -> Result<ServiceDaemon> {
+/// The returned [`ServiceDaemon`] must be kept alive for as long as discovery
+/// should run.
+pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<ServiceDaemon> {
     let mdns = ServiceDaemon::new()?;
 
-    let mut properties = HashMap::new();
-    properties.insert("n".to_string(), endpoint_info_b64.to_string());
+    let instance_name = encode_instance_name(&config.endpoint_id);
+    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
+        .unwrap_or_default()
+        .to_string();
+    let properties = build_txt_properties(config);
+    let host_name = format!("{}.local.", sanitize_dns_label(&config.hostname));
 
-    let host_name = format!("{instance_name}.local.");
     let service_info = ServiceInfo::new(
         SERVICE_TYPE,
-        instance_name,
+        &instance_name,
         &host_name,
         "",
-        port,
+        config.port,
         Some(properties),
     )?
     .enable_addr_auto();
@@ -51,38 +369,64 @@ pub fn start_mdns(
     let own_fullname = service_info.get_fullname().to_string();
     mdns.register(service_info)?;
 
+    tracing::info!(
+        "mDNS advertising instance={} (id={own_endpoint_id}, host={host_name}, name={:?}) on {SERVICE_TYPE}",
+        instance_name,
+        config.endpoint_info.name.as_deref().unwrap_or("")
+    );
+
     let receiver = mdns.browse(SERVICE_TYPE)?;
     std::thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
             match event {
                 ServiceEvent::ServiceResolved(info) => {
-                    if info.get_fullname() == own_fullname {
-                        continue; // Never report ourselves as a peer.
+                    let fullname = info.get_fullname().to_string();
+                    if fullname == own_fullname {
+                        continue;
                     }
+                    let label = service_instance_label(&fullname);
+                    let Some(endpoint_id) = decode_instance_name(label) else {
+                        tracing::debug!("ignoring non-QuickShare service instance: {fullname}");
+                        continue;
+                    };
+                    if endpoint_id == own_endpoint_id {
+                        continue;
+                    }
+                    let Some(ip) = select_preferred_address(info.get_addresses()) else {
+                        tracing::debug!("peer {fullname} has no non-loopback address, skipping");
+                        continue;
+                    };
 
-                    let Some(ip) = info.get_addresses().iter().next() else {
+                    let n_txt = info.get_property_val_str(TXT_ENDPOINT_INFO);
+                    let kid_txt = info.get_property_val_str(TXT_QUICKDROP_KEY_FINGERPRINT);
+                    let caps_txt = info.get_property_val_str(TXT_QUICKDROP_CAPS);
+                    let Some(peer_info) = parse_peer_info(&endpoint_id, n_txt, kid_txt, caps_txt)
+                    else {
                         tracing::debug!(
-                            "peer {} resolved without an address, skipping",
-                            info.get_fullname()
+                            "peer {fullname} missing or invalid `{TXT_ENDPOINT_INFO}` TXT record, skipping"
                         );
                         continue;
                     };
 
                     let peer = PeerDevice {
-                        name: info.get_fullname().to_string(),
-                        addr: SocketAddr::new(*ip, info.get_port()),
+                        endpoint_id,
+                        fullname,
+                        addr: SocketAddr::new(ip, info.get_port()),
+                        info: peer_info,
                     };
-                    tracing::info!("discovered peer: {} at {}", peer.name, peer.addr);
-                    if peer_tx.blocking_send(peer).is_err() {
+                    if peer_tx.blocking_send(PeerEvent::Discovered(peer)).is_err() {
                         tracing::warn!("peer channel closed, mDNS browse stopping");
                         return;
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    tracing::info!("peer went away: {fullname}");
-                    // Removal events carry no address; the coordinator keys
-                    // peers by full name and can prune on this signal once
-                    // a dedicated event type is added.
+                    if peer_tx
+                        .blocking_send(PeerEvent::Removed { fullname })
+                        .is_err()
+                    {
+                        tracing::warn!("peer channel closed, mDNS browse stopping");
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -90,4 +434,192 @@ pub fn start_mdns(
     });
 
     Ok(mdns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn instance_name_matches_quickdrop_10_byte_format() {
+        let id = *b"Ab3Z";
+        let encoded = encode_instance_name(&id);
+        assert!(!encoded.contains('='));
+        assert!(!encoded.contains('+'));
+        assert!(!encoded.contains('/'));
+
+        let raw = url_safe_base64_decode(&encoded).unwrap();
+        assert_eq!(raw.len(), 10);
+        assert_eq!(raw[0], 0x23);
+        assert_eq!(&raw[1..5], b"Ab3Z");
+        assert_eq!(&raw[5..8], &[0xFC, 0x9F, 0x5E]);
+        assert_eq!(&raw[8..10], &[0, 0]);
+
+        assert_eq!(decode_instance_name(&encoded).as_deref(), Some("Ab3Z"));
+        assert_eq!(
+            service_instance_label(&format!("{encoded}._FC9F5ED42C8A._tcp.local.")),
+            encoded
+        );
+
+        // Wrong PCP, wrong service hash, and truncated payloads are rejected.
+        let bad_pcp =
+            url_safe_base64_encode(&[0x24, b'A', b'B', b'C', b'D', 0xFC, 0x9F, 0x5E, 0, 0]);
+        assert!(decode_instance_name(&bad_pcp).is_none());
+        let bad_hash =
+            url_safe_base64_encode(&[0x23, b'A', b'B', b'C', b'D', 0x00, 0x00, 0x00, 0, 0]);
+        assert!(decode_instance_name(&bad_hash).is_none());
+        assert!(decode_instance_name(&url_safe_base64_encode(&[0x23, 1, 2])).is_none());
+    }
+
+    #[test]
+    fn parse_peer_info_decodes_endpoint_and_quickdrop_capabilities() {
+        let ep = EndpointInfo::new("My Mac", DeviceType::Computer);
+        let n_txt = ep.to_txt_value();
+
+        let info = parse_peer_info(
+            "XY12",
+            Some(&n_txt),
+            Some("  AABBCCDDEEFF  "),
+            Some("nsync1, cliprecv1, future_cap"),
+        )
+        .unwrap();
+        assert_eq!(info.id.as_deref(), Some("XY12"));
+        assert_eq!(info.name.as_deref(), Some("My Mac"));
+        assert_eq!(info.device_type, DeviceType::Computer);
+        assert!(info.is_quickdrop_peer);
+        assert_eq!(info.key_fingerprint.as_deref(), Some("aabbccddeeff"));
+        assert!(info.supports_notification_sync);
+        assert!(info.supports_clipboard_receive);
+
+        // Standard Quick Share peer without QuickDrop TXT keys.
+        let android = parse_peer_info("AN99", Some(&n_txt), None, None).unwrap();
+        assert!(!android.is_quickdrop_peer);
+        assert!(android.key_fingerprint.is_none());
+        assert!(!android.supports_notification_sync);
+        assert!(!android.supports_clipboard_receive);
+
+        // Missing `n` TXT record yields None.
+        assert!(parse_peer_info("NOPE", None, None, None).is_none());
+
+        // Valid base64 but truncated EndpointInfo falls back to unnamed/unknown.
+        let bad_ep = url_safe_base64_encode(&[1, 2, 3]);
+        let fallback = parse_peer_info("FALL", Some(&bad_ep), None, None).unwrap();
+        assert_eq!(fallback.name.as_deref(), Some(UNNAMED_PEER_FALLBACK));
+        assert_eq!(fallback.device_type, DeviceType::Unknown);
+    }
+
+    #[test]
+    fn peer_registry_upsert_remove_and_stale_removal() {
+        let mut registry = PeerRegistry::new();
+        let make_peer = |id: &str, fullname: &str, port: u16, fp: Option<&str>| PeerDevice {
+            endpoint_id: id.to_string(),
+            fullname: fullname.to_string(),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), port),
+            info: RemoteDeviceInfo::new(
+                Some("Pixel".into()),
+                Some(DeviceType::Phone),
+                Some(id.to_string()),
+                fp.is_some(),
+                fp.map(str::to_string),
+                false,
+                true,
+            ),
+        };
+
+        let first = make_peer(
+            "AB12",
+            "old._FC9F5ED42C8A._tcp.local.",
+            5000,
+            Some("aabbcc"),
+        );
+        assert!(registry.upsert(first).is_none());
+        assert_eq!(registry.len(), 1);
+        assert_eq!(
+            registry
+                .find_by_key_fingerprint("AABBCC")
+                .unwrap()
+                .endpoint_id,
+            "AB12"
+        );
+
+        // Replacing the service for the same endpoint ID updates address and fullname.
+        let second = make_peer(
+            "AB12",
+            "new._FC9F5ED42C8A._tcp.local.",
+            5001,
+            Some("aabbcc"),
+        );
+        assert!(registry.upsert(second).is_some());
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.get("AB12").unwrap().addr.port(), 5001);
+
+        // Delayed removal for the old fullname must be ignored.
+        assert!(registry
+            .remove_by_fullname("old._FC9F5ED42C8A._tcp.local.")
+            .is_none());
+        assert_eq!(registry.len(), 1);
+
+        // Removal for the active fullname prunes the peer.
+        let removed = registry
+            .remove_by_fullname("new._FC9F5ED42C8A._tcp.local.")
+            .unwrap();
+        assert_eq!(removed.endpoint_id, "AB12");
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn sanitize_dns_label_and_preferred_address() {
+        assert_eq!(sanitize_dns_label("My_Gaming PC!"), "My-Gaming-PC");
+        assert_eq!(sanitize_dns_label("   ---  "), "windows-pc");
+
+        let mut addrs = HashSet::new();
+        addrs.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(select_preferred_address(&addrs).is_none());
+
+        let v6_ll: IpAddr = "fe80::1".parse().unwrap();
+        let v6_global: IpAddr = "fd00::1".parse().unwrap();
+        let v4: IpAddr = "192.168.1.42".parse().unwrap();
+        addrs.insert(v6_ll);
+        assert_eq!(select_preferred_address(&addrs), Some(v6_ll));
+        addrs.insert(v6_global);
+        assert_eq!(select_preferred_address(&addrs), Some(v6_global));
+        addrs.insert(v4);
+        assert_eq!(select_preferred_address(&addrs), Some(v4));
+    }
+
+    #[test]
+    fn endpoint_id_persists_and_txt_properties_include_quickdrop_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-endpoint-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("endpoint_id.txt");
+
+        let first = load_or_create_endpoint_id(&path).unwrap();
+        let second = load_or_create_endpoint_id(&path).unwrap();
+        assert_eq!(first, second);
+        assert!(first.iter().all(|b| b.is_ascii_alphanumeric()));
+
+        let config = MdnsConfig {
+            endpoint_id: first,
+            hostname: "DESKTOP-TEST".into(),
+            endpoint_info: EndpointInfo::new("DESKTOP-TEST", DeviceType::Computer),
+            key_fingerprint: "0123456789AB".into(),
+            capabilities: default_capabilities(),
+            port: 50362,
+        };
+        let props = build_txt_properties(&config);
+        assert_eq!(
+            props.get(TXT_QUICKDROP_KEY_FINGERPRINT).map(String::as_str),
+            Some("0123456789ab")
+        );
+        assert_eq!(
+            props.get(TXT_QUICKDROP_CAPS).map(String::as_str),
+            Some("nsync1,cliprecv1")
+        );
+        let decoded = EndpointInfo::from_txt_value(props.get(TXT_ENDPOINT_INFO).unwrap()).unwrap();
+        assert_eq!(decoded.name.as_deref(), Some("DESKTOP-TEST"));
+        assert_eq!(decoded.device_type, DeviceType::Computer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
