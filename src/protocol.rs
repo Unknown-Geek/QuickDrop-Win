@@ -3,43 +3,96 @@
 //!
 //! * Inbound & outbound `PairingMetadata` QR pairing exchanges
 //! * Inbound `MirroredNotificationMetadata` delivery (trust + grant enforced)
-//! * Inbound & outbound `REMOTE_COPY` clipboard sync (trust + grant enforced)
-//!
-//! File/text/URL transfer handling and consent dialogs arrive in Step 6.
+//! * Inbound & outbound `REMOTE_COPY` clipboard sync (trust + grant + toggle)
+//! * Inbound & outbound file, plain text, URL, and Wi-Fi credential transfers
+//!   with PIN-verified user consent and optional device trusting
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use prost::Message;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{hex_encode, public_key_id};
 use crate::endpoint_info::EndpointInfo;
-use crate::error::NearbyError;
+use crate::error::{CancellationReason, NearbyError};
 use crate::identity::IdentityManager;
-use crate::model::{PairingUseCase, RemoteDeviceInfo};
+use crate::model::{
+    FileMetadata, PairingUseCase, RemoteDeviceInfo, TransferMetadata, TransferType,
+};
 use crate::nearby_connection::{
     InboundSession, OutboundSession, ReceiverAuthenticationPolicy, SessionEvent,
 };
 use crate::pairing::{self, PairingMode};
+use crate::proto::nearby_connections::{
+    offline_frame,
+    payload_transfer_frame::{
+        payload_chunk::Flags as ChunkFlags, payload_header::PayloadType, PacketType, PayloadChunk,
+        PayloadHeader,
+    },
+    v1_frame, OfflineFrame, PayloadTransferFrame, V1Frame,
+};
 use crate::proto::nearby_sharing::{
     connection_response_frame::Status as SharingResponseStatus, frame as sharing_frame,
     introduction_frame::SharingUseCase, text_metadata, v1_frame as sharing_v1_frame,
-    Frame as SharingFrame, IntroductionFrame, MirroredNotificationMetadata, PairingMetadata,
-    PublicCertificate, TextMetadata, V1Frame as SharingV1Frame,
+    FileMetadata as ProtoFileMetadata, Frame as SharingFrame, IntroductionFrame,
+    MirroredNotificationMetadata, PairingMetadata, PublicCertificate, TextMetadata,
+    V1Frame as SharingV1Frame, WifiCredentials,
 };
 use crate::proto::secure_message::GenericPublicKey;
 use crate::secure_message::encode_message;
+use crate::transfer::{self, IncomingFileWriter, FILE_CHUNK_SIZE};
 use crate::trust::TrustStore;
 
+/// How long to wait for the user to accept or decline an incoming transfer.
+pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Consent decision returned by the tray UI or CLI prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsentDecision {
+    pub accept: bool,
+    pub trust_device: bool,
+}
+
+/// Request sent to the tray UI (or CLI fallback) when an untrusted peer
+/// initiates a file, text, URL, or Wi-Fi transfer.
+#[derive(Debug)]
+pub struct ConsentPromptRequest {
+    pub device_name: String,
+    pub pin_code: String,
+    pub description: String,
+    pub allows_trust: bool,
+    pub response_tx: oneshot::Sender<ConsentDecision>,
+}
+
+/// Per-session configuration passed to [`handle_session`].
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub pairing_mode: PairingMode,
+    pub clipboard_sync_enabled: bool,
+    pub save_dir: PathBuf,
+    pub consent_tx: mpsc::UnboundedSender<ConsentPromptRequest>,
+}
+
 /// Decoded events from an inbound Quick Share session.
-#[allow(dead_code)] // FileTransfer is populated in Step 6.
 #[derive(Debug)]
 pub enum IncomingEvent {
     ClipboardText {
         text: String,
+        sender_name: String,
+    },
+    Url {
+        url: String,
+        sender_name: String,
+    },
+    WifiCredentials {
+        ssid: String,
+        password: String,
         sender_name: String,
     },
     Notification {
@@ -56,9 +109,9 @@ pub enum IncomingEvent {
         fingerprint: String,
         use_case: PairingUseCase,
     },
-    FileTransfer {
-        filename: String,
-        size: u64,
+    FileTransferComplete {
+        sender_name: String,
+        saved_files: Vec<PathBuf>,
     },
 }
 
@@ -67,9 +120,9 @@ pub async fn handle_connection(
     stream: TcpStream,
     identity: Arc<IdentityManager>,
     trust_store: Arc<TrustStore>,
-    pairing_mode: PairingMode,
+    config: SessionConfig,
 ) -> Result<Option<IncomingEvent>> {
-    handle_session(stream, &identity, &trust_store, pairing_mode).await
+    handle_session(stream, &identity, &trust_store, &config).await
 }
 
 /// Generic session handler used by both `TcpStream` connections and in-memory
@@ -78,7 +131,7 @@ pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     identity: &IdentityManager,
     trust_store: &TrustStore,
-    pairing_mode: PairingMode,
+    config: &SessionConfig,
 ) -> Result<Option<IncomingEvent>> {
     let mut session = InboundSession::new(stream);
     let outcome = session.accept(identity, trust_store).await?;
@@ -101,10 +154,7 @@ pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
         None => session.next_introduction().await?,
     };
     let Some(intro) = intro_frame.v1.and_then(|v1| v1.introduction) else {
-        let _ = session
-            .send_connection_response(SharingResponseStatus::Reject)
-            .await;
-        let _ = session.send_disconnection().await;
+        reject_and_close(&mut session, SharingResponseStatus::Reject).await;
         return Ok(None);
     };
 
@@ -114,7 +164,7 @@ pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
             &mut session,
             identity,
             trust_store,
-            pairing_mode,
+            config.pairing_mode,
             device_info,
             &device_name,
             intro,
@@ -122,7 +172,20 @@ pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     }
 
-    // 2. Clipboard sync (`REMOTE_COPY` text payload).
+    // 2. File transfers.
+    if !intro.file_metadata.is_empty() && intro.text_metadata.is_empty() {
+        return handle_incoming_files(
+            &mut session,
+            trust_store,
+            config,
+            device_info,
+            &device_name,
+            intro.file_metadata,
+        )
+        .await;
+    }
+
+    // 3. Text, URL, and automatic clipboard sync (`REMOTE_COPY`).
     if let Some(text_meta) = intro.text_metadata.first() {
         let is_url = text_meta.r#type == Some(text_metadata::Type::Url as i32);
         let is_remote_copy = intro.use_case == Some(SharingUseCase::RemoteCopy as i32);
@@ -130,32 +193,361 @@ pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
             return handle_incoming_clipboard_sync(
                 &mut session,
                 trust_store,
+                config.clipboard_sync_enabled,
                 &device_name,
                 text_meta,
             )
             .await;
         }
-        tracing::info!(
-            "ignoring non-clipboard text/URL transfer from {device_name} (deferred to Step 6)"
-        );
-        let _ = session
-            .send_connection_response(SharingResponseStatus::Reject)
-            .await;
-        let _ = session.send_disconnection().await;
+        return handle_incoming_text_or_url(
+            &mut session,
+            trust_store,
+            config,
+            device_info,
+            &device_name,
+            text_meta,
+            is_url,
+        )
+        .await;
+    }
+
+    // 4. Wi-Fi credential transfers.
+    if let Some(wifi_meta) = intro.wifi_credentials_metadata.first() {
+        return handle_incoming_wifi(
+            &mut session,
+            trust_store,
+            config,
+            device_info,
+            &device_name,
+            wifi_meta.ssid.as_deref().unwrap_or("Wi-Fi"),
+            wifi_meta.payload_id,
+        )
+        .await;
+    }
+
+    tracing::info!("rejecting unsupported transfer from {device_name}");
+    reject_and_close(
+        &mut session,
+        SharingResponseStatus::UnsupportedAttachmentType,
+    )
+    .await;
+    Ok(None)
+}
+
+async fn handle_incoming_files<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut InboundSession<S>,
+    trust_store: &TrustStore,
+    config: &SessionConfig,
+    device_info: Option<RemoteDeviceInfo>,
+    device_name: &str,
+    proto_files: Vec<ProtoFileMetadata>,
+) -> Result<Option<IncomingEvent>> {
+    let mut files = Vec::with_capacity(proto_files.len());
+    let mut metadata_list = Vec::with_capacity(proto_files.len());
+    for file in proto_files {
+        let Some(payload_id) = file.payload_id else {
+            reject_and_close(session, SharingResponseStatus::Reject).await;
+            return Err(NearbyError::RequiredFieldMissing("fileMetadata.payloadId").into());
+        };
+        let meta = FileMetadata {
+            name: file.name.unwrap_or_else(|| "file".to_string()),
+            size: file.size.unwrap_or(0),
+            mime_type: file
+                .mime_type
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+        };
+        metadata_list.push(meta.clone());
+        files.push((payload_id, meta));
+    }
+
+    let transfer_meta = TransferMetadata {
+        files: metadata_list,
+        id: format!("{:x}", rand::random::<u64>()),
+        pin_code: session.pin_code().map(str::to_string),
+        text_description: None,
+        transfer_type: TransferType::File,
+        allows_to_be_added_as_trusted_device: session.peer_certificate().is_some(),
+        is_clipboard_sync: false,
+    };
+
+    let mut writer = match IncomingFileWriter::prepare(&config.save_dir, files) {
+        Ok(writer) => writer,
+        Err(e) => {
+            reject_and_close(session, SharingResponseStatus::Reject).await;
+            return Err(e.into());
+        }
+    };
+
+    let decision = obtain_consent(session, config, device_name, &transfer_meta).await;
+    if !decision.accept {
+        reject_and_close(session, SharingResponseStatus::Reject).await;
         return Ok(None);
     }
 
-    // 3. Files / Wi-Fi / unsupported types (deferred to Step 6).
-    tracing::info!(
-        "ignoring transfer from {device_name}: files={} wifi={} (deferred to Step 6)",
-        intro.file_metadata.len(),
-        intro.wifi_credentials_metadata.len(),
-    );
-    let _ = session
-        .send_connection_response(SharingResponseStatus::UnsupportedAttachmentType)
-        .await;
+    if decision.trust_device {
+        persist_transfer_trust(session, trust_store, device_info.as_ref(), device_name);
+    }
+
+    writer.create_files()?;
+    session
+        .send_connection_response(SharingResponseStatus::Accept)
+        .await?;
+
+    let receive_result: Result<()> = async {
+        loop {
+            match session.next_event().await {
+                Ok(SessionEvent::FileChunk(chunk)) => {
+                    if writer.write_file_chunk(&chunk)? {
+                        break;
+                    }
+                }
+                Ok(SessionEvent::BytesPayload { id, data }) => {
+                    if let Some(done) = writer.write_bytes_file(id, &data)? {
+                        if done {
+                            break;
+                        }
+                    }
+                }
+                Ok(SessionEvent::Disconnected) => {
+                    if writer.finalize_on_disconnect() {
+                        break;
+                    }
+                    return Err(
+                        NearbyError::protocol("peer disconnected before files completed").into(),
+                    );
+                }
+                Ok(SessionEvent::TransferSetup(_)) => {}
+                Err(e) => {
+                    if writer.finalize_on_disconnect() {
+                        tracing::info!(
+                            "recovered completed file(s) from {device_name} after disconnect: {e}"
+                        );
+                        break;
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = receive_result {
+        writer.finalize_on_disconnect();
+        let _ = session.send_disconnection().await;
+        return Err(e);
+    }
+
     let _ = session.send_disconnection().await;
-    Ok(None)
+    tracing::debug!(
+        "finished receiving {}/{} bytes across {} file(s) from {device_name}",
+        writer.bytes_transferred,
+        writer.total_bytes,
+        writer.saved_files.len()
+    );
+    Ok(Some(IncomingEvent::FileTransferComplete {
+        sender_name: device_name.to_string(),
+        saved_files: writer.saved_files,
+    }))
+}
+
+async fn handle_incoming_text_or_url<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut InboundSession<S>,
+    trust_store: &TrustStore,
+    config: &SessionConfig,
+    device_info: Option<RemoteDeviceInfo>,
+    device_name: &str,
+    text_meta: &TextMetadata,
+    is_url: bool,
+) -> Result<Option<IncomingEvent>> {
+    let Some(expected_payload_id) = text_meta.payload_id else {
+        reject_and_close(session, SharingResponseStatus::Reject).await;
+        return Err(NearbyError::RequiredFieldMissing("textMetadata.payloadId").into());
+    };
+
+    let transfer_meta = TransferMetadata {
+        files: Vec::new(),
+        id: format!("{:x}", rand::random::<u64>()),
+        pin_code: session.pin_code().map(str::to_string),
+        text_description: text_meta.text_title.clone(),
+        transfer_type: if is_url {
+            TransferType::Url
+        } else {
+            TransferType::Text
+        },
+        allows_to_be_added_as_trusted_device: session.peer_certificate().is_some(),
+        is_clipboard_sync: false,
+    };
+
+    let decision = obtain_consent(session, config, device_name, &transfer_meta).await;
+    if !decision.accept {
+        reject_and_close(session, SharingResponseStatus::Reject).await;
+        return Ok(None);
+    }
+
+    if decision.trust_device {
+        persist_transfer_trust(session, trust_store, device_info.as_ref(), device_name);
+    }
+
+    session
+        .send_connection_response(SharingResponseStatus::Accept)
+        .await?;
+
+    let payload_bytes = wait_for_bytes_payload(session, expected_payload_id).await?;
+    let _ = session.send_disconnection().await;
+    let text = String::from_utf8(payload_bytes)
+        .map_err(|_| NearbyError::protocol("incoming text payload is not valid UTF-8"))?;
+
+    if is_url {
+        Ok(Some(IncomingEvent::Url {
+            url: text,
+            sender_name: device_name.to_string(),
+        }))
+    } else {
+        Ok(Some(IncomingEvent::ClipboardText {
+            text,
+            sender_name: device_name.to_string(),
+        }))
+    }
+}
+
+async fn handle_incoming_wifi<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut InboundSession<S>,
+    trust_store: &TrustStore,
+    config: &SessionConfig,
+    device_info: Option<RemoteDeviceInfo>,
+    device_name: &str,
+    ssid: &str,
+    payload_id: Option<i64>,
+) -> Result<Option<IncomingEvent>> {
+    let Some(expected_payload_id) = payload_id else {
+        reject_and_close(session, SharingResponseStatus::Reject).await;
+        return Err(NearbyError::RequiredFieldMissing("wifiMetadata.payloadId").into());
+    };
+
+    let transfer_meta = TransferMetadata {
+        files: Vec::new(),
+        id: format!("{:x}", rand::random::<u64>()),
+        pin_code: session.pin_code().map(str::to_string),
+        text_description: Some(ssid.to_string()),
+        transfer_type: TransferType::WifiPassword,
+        allows_to_be_added_as_trusted_device: session.peer_certificate().is_some(),
+        is_clipboard_sync: false,
+    };
+
+    let decision = obtain_consent(session, config, device_name, &transfer_meta).await;
+    if !decision.accept {
+        reject_and_close(session, SharingResponseStatus::Reject).await;
+        return Ok(None);
+    }
+
+    if decision.trust_device {
+        persist_transfer_trust(session, trust_store, device_info.as_ref(), device_name);
+    }
+
+    session
+        .send_connection_response(SharingResponseStatus::Accept)
+        .await?;
+
+    let payload_bytes = wait_for_bytes_payload(session, expected_payload_id).await?;
+    let _ = session.send_disconnection().await;
+
+    let password = WifiCredentials::decode(payload_bytes.as_slice())
+        .ok()
+        .and_then(|creds| creds.password)
+        .or_else(|| String::from_utf8(payload_bytes).ok())
+        .unwrap_or_default();
+
+    Ok(Some(IncomingEvent::WifiCredentials {
+        ssid: ssid.to_string(),
+        password,
+        sender_name: device_name.to_string(),
+    }))
+}
+
+async fn obtain_consent<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &InboundSession<S>,
+    config: &SessionConfig,
+    device_name: &str,
+    metadata: &TransferMetadata,
+) -> ConsentDecision {
+    if session.is_authenticated() {
+        tracing::info!("auto-accepting transfer from trusted device {device_name}");
+        return ConsentDecision {
+            accept: true,
+            trust_device: false,
+        };
+    }
+
+    let (response_tx, response_rx) = oneshot::channel();
+    let req = ConsentPromptRequest {
+        device_name: device_name.to_string(),
+        pin_code: metadata.pin_code.clone().unwrap_or_else(|| "?".to_string()),
+        description: metadata.description(device_name),
+        allows_trust: metadata.allows_to_be_added_as_trusted_device,
+        response_tx,
+    };
+    if config.consent_tx.send(req).is_err() {
+        tracing::warn!("consent handler unavailable; declining transfer from {device_name}");
+        return ConsentDecision {
+            accept: false,
+            trust_device: false,
+        };
+    }
+
+    match tokio::time::timeout(CONSENT_TIMEOUT, response_rx).await {
+        Ok(Ok(decision)) => decision,
+        _ => {
+            tracing::info!("consent prompt timed out or canceled for {device_name}");
+            ConsentDecision {
+                accept: false,
+                trust_device: false,
+            }
+        }
+    }
+}
+
+/// Validates and stores the peer's certificate in [`TrustStore`] when the user
+/// accepts and trusts a device during a PIN-verified transfer.
+fn persist_transfer_trust<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &InboundSession<S>,
+    trust_store: &TrustStore,
+    device_info: Option<&RemoteDeviceInfo>,
+    device_name: &str,
+) {
+    let Some(peer_cert) = session.peer_certificate() else {
+        tracing::warn!("cannot trust {device_name}: peer did not present a QuickDrop certificate");
+        return;
+    };
+    let Some(secret_id_hex) = validate_peer_certificate_id(peer_cert) else {
+        tracing::warn!("cannot trust {device_name}: invalid certificate key ID");
+        return;
+    };
+    if let Some(existing_bytes) = trust_store.find_trusted_key_hex(&secret_id_hex) {
+        if let Ok(current_bytes) = encode_message(peer_cert) {
+            if current_bytes != existing_bytes {
+                tracing::warn!(
+                    "refusing to overwrite trusted certificate for {device_name} ({secret_id_hex})"
+                );
+                return;
+            }
+        }
+    }
+    let mut trusted_device = device_info.cloned().unwrap_or_else(|| {
+        RemoteDeviceInfo::new(
+            Some(device_name.to_string()),
+            None,
+            None,
+            true,
+            None,
+            false,
+            false,
+        )
+    });
+    trusted_device.is_quickdrop_peer = true;
+    trusted_device.key_fingerprint = Some(secret_id_hex.clone());
+    trust_store.add_trusted(peer_cert, &trusted_device, &[]);
+    tracing::info!("added {device_name} ({secret_id_hex}) to trusted devices");
 }
 
 async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
@@ -346,9 +738,15 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
 async fn handle_incoming_clipboard_sync<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut InboundSession<S>,
     trust_store: &TrustStore,
+    clipboard_sync_enabled: bool,
     device_name: &str,
     text_meta: &TextMetadata,
 ) -> Result<Option<IncomingEvent>> {
+    if !clipboard_sync_enabled {
+        tracing::info!("ignoring incoming clipboard sync from {device_name} (disabled)");
+        reject_and_close(session, SharingResponseStatus::Reject).await;
+        return Ok(None);
+    }
     let peer_fp = peer_fingerprint_hex(session.peer_certificate());
     let allowed = session.is_authenticated()
         && session.receiver_authentication_accepted()
@@ -370,24 +768,7 @@ async fn handle_incoming_clipboard_sync<S: AsyncRead + AsyncWrite + Unpin>(
         .send_connection_response(SharingResponseStatus::Accept)
         .await?;
 
-    let payload_bytes = loop {
-        match session.next_event().await? {
-            SessionEvent::BytesPayload { id, data } if id == expected_payload_id => break data,
-            SessionEvent::BytesPayload { id, .. } => {
-                tracing::debug!(
-                    "ignoring unexpected payload ID {id} (expected {expected_payload_id})"
-                );
-            }
-            SessionEvent::Disconnected => {
-                return Err(NearbyError::protocol(
-                    "peer disconnected before sending clipboard payload",
-                )
-                .into());
-            }
-            SessionEvent::TransferSetup(_) | SessionEvent::FileChunk(_) => {}
-        }
-    };
-
+    let payload_bytes = wait_for_bytes_payload(session, expected_payload_id).await?;
     let _ = session.send_disconnection().await;
     let text = String::from_utf8(payload_bytes)
         .map_err(|_| NearbyError::protocol("incoming clipboard payload is not valid UTF-8"))?;
@@ -396,6 +777,31 @@ async fn handle_incoming_clipboard_sync<S: AsyncRead + AsyncWrite + Unpin>(
         text,
         sender_name: device_name.to_string(),
     }))
+}
+
+async fn wait_for_bytes_payload<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut InboundSession<S>,
+    expected_payload_id: i64,
+) -> Result<Vec<u8>> {
+    loop {
+        match session.next_event().await? {
+            SessionEvent::BytesPayload { id, data } if id == expected_payload_id => {
+                return Ok(data);
+            }
+            SessionEvent::BytesPayload { id, .. } => {
+                tracing::debug!(
+                    "ignoring unexpected payload ID {id} (expected {expected_payload_id})"
+                );
+            }
+            SessionEvent::Disconnected => {
+                return Err(NearbyError::protocol(
+                    "peer disconnected before sending expected payload",
+                )
+                .into());
+            }
+            SessionEvent::TransferSetup(_) | SessionEvent::FileChunk(_) => {}
+        }
+    }
 }
 
 async fn reject_and_close<S: AsyncRead + AsyncWrite + Unpin>(
@@ -497,6 +903,223 @@ pub fn build_remote_copy_introduction(text: &str, payload_id: i64) -> SharingFra
             ..Default::default()
         }),
     }
+}
+
+/// Sends one or more files over TCP using Quick Share's 512 KiB `FILE` chunking.
+pub async fn send_files(
+    addr: SocketAddr,
+    local_endpoint_id: &[u8],
+    local_endpoint_info: &EndpointInfo,
+    identity: &IdentityManager,
+    trust_store: &TrustStore,
+    paths: &[PathBuf],
+) -> Result<String> {
+    let stream = TcpStream::connect(addr).await?;
+    send_files_stream(
+        stream,
+        local_endpoint_id,
+        local_endpoint_info,
+        identity,
+        trust_store,
+        paths,
+    )
+    .await
+}
+
+/// Sends one or more files over `stream` and returns the session PIN code.
+pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    local_endpoint_id: &[u8],
+    local_endpoint_info: &EndpointInfo,
+    identity: &IdentityManager,
+    trust_store: &TrustStore,
+    paths: &[PathBuf],
+) -> Result<String> {
+    if paths.is_empty() {
+        bail!("no files selected to send");
+    }
+
+    struct OutgoingEntry {
+        path: PathBuf,
+        name: String,
+        size: i64,
+        payload_id: i64,
+    }
+
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut file_metadata = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = tokio::fs::metadata(path).await?;
+        if !meta.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let name = transfer::sanitize_filename(raw_name);
+        let size = meta.len() as i64;
+        let payload_id: i64 = rand::random();
+        let (mime_type, kind) = transfer::classify_file(path);
+        file_metadata.push(ProtoFileMetadata {
+            name: Some(name.clone()),
+            r#type: Some(kind as i32),
+            payload_id: Some(payload_id),
+            size: Some(size),
+            mime_type: Some(mime_type.to_string()),
+            id: Some(rand::random()),
+            ..Default::default()
+        });
+        entries.push(OutgoingEntry {
+            path: path.clone(),
+            name,
+            size,
+            payload_id,
+        });
+    }
+
+    let mut outbound = OutboundSession::new(stream, ReceiverAuthenticationPolicy::None);
+    outbound
+        .connect(
+            local_endpoint_id,
+            local_endpoint_info,
+            identity,
+            trust_store,
+            None,
+        )
+        .await?;
+    let pin = outbound.pin_code().unwrap_or("?").to_string();
+    tracing::info!("connected to receiver for file transfer (PIN: {pin})");
+
+    let intro = SharingFrame {
+        version: Some(sharing_frame::Version::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(sharing_v1_frame::FrameType::Introduction as i32),
+            introduction: Some(IntroductionFrame {
+                file_metadata,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    outbound.send_transfer_setup_frame(&intro).await?;
+    outbound.wait_for_transfer_response().await?;
+
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    for entry in entries {
+        let mut file = tokio::fs::File::open(&entry.path).await?;
+        let mut offset: i64 = 0;
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let frame = OfflineFrame {
+                version: Some(offline_frame::Version::V1 as i32),
+                v1: Some(V1Frame {
+                    r#type: Some(v1_frame::FrameType::PayloadTransfer as i32),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data as i32),
+                        payload_header: Some(PayloadHeader {
+                            id: Some(entry.payload_id),
+                            r#type: Some(PayloadType::File as i32),
+                            total_size: Some(entry.size),
+                            is_sensitive: Some(false),
+                            file_name: Some(entry.name.clone()),
+                            ..Default::default()
+                        }),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(0),
+                            offset: Some(offset),
+                            body: Some(buf[..n].to_vec()),
+                            index: None,
+                        }),
+                        control_message: None,
+                    }),
+                    ..Default::default()
+                }),
+            };
+            outbound.send_offline_frame(&frame).await?;
+            offset += n as i64;
+        }
+
+        // Send EOF chunk matching OutboundNearbyConnection.swift:661-675.
+        let eof = OfflineFrame {
+            version: Some(offline_frame::Version::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(v1_frame::FrameType::PayloadTransfer as i32),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Data as i32),
+                    payload_header: Some(PayloadHeader {
+                        id: Some(entry.payload_id),
+                        r#type: Some(PayloadType::File as i32),
+                        total_size: Some(entry.size),
+                        is_sensitive: Some(false),
+                        ..Default::default()
+                    }),
+                    payload_chunk: Some(PayloadChunk {
+                        flags: Some(ChunkFlags::LastChunk as i32),
+                        offset: Some(offset),
+                        body: None,
+                        index: None,
+                    }),
+                    control_message: None,
+                }),
+                ..Default::default()
+            }),
+        };
+        outbound.send_offline_frame(&eof).await?;
+    }
+
+    // Matches OutboundNearbyConnection.swift:606 so the receiver can process EOF.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let _ = outbound.send_disconnection().await;
+    Ok(pin)
+}
+
+/// Connects over TCP and sends plain text (non-`REMOTE_COPY`).
+#[allow(dead_code)] // Exposed for CLI/UI text send flows and tests.
+pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    local_endpoint_id: &[u8],
+    local_endpoint_info: &EndpointInfo,
+    identity: &IdentityManager,
+    trust_store: &TrustStore,
+    text: &str,
+) -> Result<()> {
+    let mut outbound = OutboundSession::new(stream, ReceiverAuthenticationPolicy::None);
+    outbound
+        .connect(
+            local_endpoint_id,
+            local_endpoint_info,
+            identity,
+            trust_store,
+            None,
+        )
+        .await?;
+    let payload_id: i64 = rand::random();
+    let intro = SharingFrame {
+        version: Some(sharing_frame::Version::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(sharing_v1_frame::FrameType::Introduction as i32),
+            introduction: Some(IntroductionFrame {
+                text_metadata: vec![TextMetadata {
+                    text_title: Some(text.to_string()),
+                    r#type: Some(text_metadata::Type::Text as i32),
+                    payload_id: Some(payload_id),
+                    size: Some(text.len() as i64),
+                    id: Some(rand::random()),
+                    is_sensitive_text: Some(false),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    outbound.send_transfer_setup_frame(&intro).await?;
+    outbound.wait_for_transfer_response().await?;
+    outbound
+        .send_bytes_payload(payload_id, text.as_bytes())
+        .await?;
+    let _ = outbound.send_disconnection().await;
+    Ok(())
 }
 
 /// Connects over TCP and sends `text` as an authenticated `REMOTE_COPY`
@@ -632,10 +1255,18 @@ pub async fn send_pairing_confirmation_stream<S: AsyncRead + AsyncWrite + Unpin>
     Ok(())
 }
 
+/// Maps `NearbyError::Canceled` cleanly for user-facing logs.
+#[allow(dead_code)]
+pub fn is_user_rejection(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<NearbyError>()
+        .is_some_and(|e| matches!(e, NearbyError::Canceled(CancellationReason::UserRejected)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::DeviceType;
+    use crate::proto::nearby_sharing::WifiCredentialsMetadata;
 
     fn endpoint(name: &str, device_type: DeviceType) -> EndpointInfo {
         EndpointInfo::new(name, device_type)
@@ -650,6 +1281,23 @@ mod tests {
             None,
             true,
             true,
+        )
+    }
+
+    fn test_config(
+        pairing_mode: PairingMode,
+        clipboard_sync_enabled: bool,
+        save_dir: PathBuf,
+    ) -> (SessionConfig, mpsc::UnboundedReceiver<ConsentPromptRequest>) {
+        let (consent_tx, consent_rx) = mpsc::unbounded_channel();
+        (
+            SessionConfig {
+                pairing_mode,
+                clipboard_sync_enabled,
+                save_dir,
+                consent_tx,
+            },
+            consent_rx,
         )
     }
 
@@ -674,8 +1322,8 @@ mod tests {
         let phone_trust = TrustStore::in_memory();
         let pc_trust = TrustStore::in_memory();
         let phone_ep = endpoint("My Pixel", DeviceType::Phone);
+        let (cfg, _rx) = test_config(PairingMode::Any, true, std::env::temp_dir());
 
-        // Step 1: phone sends pairing setup request; PC approves and emits QR URI.
         let (c1, s1) = tokio::io::duplex(64 * 1024);
         let phone_ep_1 = phone_ep.clone();
         let phone_task_1 = tokio::spawn({
@@ -695,7 +1343,7 @@ mod tests {
             }
         });
 
-        let event = handle_session(s1, &pc_id, &pc_trust, PairingMode::Any)
+        let event = handle_session(s1, &pc_id, &pc_trust, &cfg)
             .await
             .unwrap()
             .unwrap();
@@ -714,7 +1362,6 @@ mod tests {
             other => panic!("expected PairingQrReady, got {other:?}"),
         };
 
-        // Step 2: phone scans QR URI and sends confirmation with SHA-256(token).
         let (c2, s2) = tokio::io::duplex(64 * 1024);
         let pc_device = device("My Windows PC", DeviceType::Computer);
         let pc_fp = pc_id.key_id_hex();
@@ -733,7 +1380,7 @@ mod tests {
             assert!(phone_trust.has_use_case_grant(PairingUseCase::ClipboardSync, Some(&pc_fp)));
         });
 
-        let event2 = handle_session(s2, &pc_id, &pc_trust, PairingMode::Any)
+        let event2 = handle_session(s2, &pc_id, &pc_trust, &cfg)
             .await
             .unwrap()
             .unwrap();
@@ -760,6 +1407,7 @@ mod tests {
         let phone_id = IdentityManager::ephemeral();
         let pc_id = IdentityManager::ephemeral();
         let pc_trust = TrustStore::in_memory();
+        let (cfg, _rx) = test_config(PairingMode::Disabled, true, std::env::temp_dir());
 
         let client_task = tokio::spawn(async move {
             let err = send_pairing_setup_stream(
@@ -775,9 +1423,7 @@ mod tests {
             assert!(err.to_string().contains("declined"));
         });
 
-        let res = handle_session(s, &pc_id, &pc_trust, PairingMode::Disabled)
-            .await
-            .unwrap();
+        let res = handle_session(s, &pc_id, &pc_trust, &cfg).await.unwrap();
         assert!(res.is_none());
         client_task.await.unwrap();
     }
@@ -788,6 +1434,7 @@ mod tests {
         let pc_id = IdentityManager::ephemeral();
         let phone_cert = phone_id.public_certificate().unwrap();
         let pc_trust = TrustStore::in_memory();
+        let (cfg, _rx) = test_config(PairingMode::Disabled, true, std::env::temp_dir());
         let meta = MirroredNotificationMetadata {
             version: Some(1),
             notification_key: Some("notif-1".into()),
@@ -798,7 +1445,6 @@ mod tests {
             posted_at_epoch_ms: Some(100),
         };
 
-        // 1. Untrusted sender -> rejected with NotificationSyncNotTrusted.
         let (c1, s1) = tokio::io::duplex(64 * 1024);
         let meta_1 = meta.clone();
         let phone_task_1 = tokio::spawn({
@@ -822,7 +1468,7 @@ mod tests {
                 assert!(outbound.wait_for_transfer_response().await.is_err());
             }
         });
-        let err = handle_session(s1, &pc_id, &pc_trust, PairingMode::Disabled)
+        let err = handle_session(s1, &pc_id, &pc_trust, &cfg)
             .await
             .unwrap_err();
         assert!(err
@@ -830,7 +1476,6 @@ mod tests {
             .is_some_and(|e| matches!(e, NearbyError::NotificationSyncNotTrusted)));
         phone_task_1.await.unwrap();
 
-        // 2. Trusted WITHOUT NotificationSync grant -> still rejected.
         pc_trust.add_trusted(
             &phone_cert,
             &device("Pixel", DeviceType::Phone),
@@ -859,7 +1504,7 @@ mod tests {
                 assert!(outbound.wait_for_transfer_response().await.is_err());
             }
         });
-        let err = handle_session(s2, &pc_id, &pc_trust, PairingMode::Disabled)
+        let err = handle_session(s2, &pc_id, &pc_trust, &cfg)
             .await
             .unwrap_err();
         assert!(err
@@ -867,7 +1512,6 @@ mod tests {
             .is_some_and(|e| matches!(e, NearbyError::NotificationSyncNotTrusted)));
         phone_task_2.await.unwrap();
 
-        // 3. Trusted WITH NotificationSync grant -> accepted and decoded.
         pc_trust.grant_use_case(PairingUseCase::NotificationSync, &phone_id.key_id_hex());
         let (c3, s3) = tokio::io::duplex(64 * 1024);
         let meta_3 = meta.clone();
@@ -889,7 +1533,7 @@ mod tests {
                 .unwrap();
             outbound.wait_for_transfer_response().await.unwrap();
         });
-        match handle_session(s3, &pc_id, &pc_trust, PairingMode::Disabled)
+        match handle_session(s3, &pc_id, &pc_trust, &cfg)
             .await
             .unwrap()
             .unwrap()
@@ -908,13 +1552,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_way_clipboard_sync_requires_mutual_trust_and_grant() {
+    async fn two_way_clipboard_sync_respects_trust_grant_and_toggle() {
         let pc_id = IdentityManager::ephemeral();
         let phone_id = IdentityManager::ephemeral();
         let pc_trust = TrustStore::in_memory();
         let phone_trust = TrustStore::in_memory();
-
-        // Mutual trust with ClipboardSync grant.
         pc_trust.add_trusted(
             &phone_id.public_certificate().unwrap(),
             &device("Pixel", DeviceType::Phone),
@@ -925,7 +1567,10 @@ mod tests {
             &device("WinPC", DeviceType::Computer),
             &[PairingUseCase::ClipboardSync],
         );
+        let (cfg_on, _rx1) = test_config(PairingMode::Disabled, true, std::env::temp_dir());
+        let (cfg_off, _rx2) = test_config(PairingMode::Disabled, false, std::env::temp_dir());
 
+        // Enabled + mutually trusted -> accepted.
         let (c1, s1) = tokio::io::duplex(64 * 1024);
         let phone_fp = phone_id.key_id_hex();
         let pc_ep = endpoint("WinPC", DeviceType::Computer);
@@ -951,8 +1596,7 @@ mod tests {
                 .unwrap();
             }
         });
-
-        match handle_session(s1, &phone_id, &phone_trust, PairingMode::Disabled)
+        match handle_session(s1, &phone_id, &phone_trust, &cfg_on)
             .await
             .unwrap()
             .unwrap()
@@ -965,11 +1609,43 @@ mod tests {
         }
         sender_task.await.unwrap();
 
-        // Untrusted sender attempting REMOTE_COPY must be rejected by the receiver.
+        // Disabled toggle -> rejected even for trusted sender.
         let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let phone_fp_2 = phone_id.key_id_hex();
+        let sender_task_2 = tokio::spawn({
+            let pc_id = IdentityManager::from_signing_key(pc_id.signing_key().clone());
+            let pc_trust = TrustStore::in_memory();
+            pc_trust.add_trusted(
+                &phone_id.public_certificate().unwrap(),
+                &device("Pixel", DeviceType::Phone),
+                &[PairingUseCase::ClipboardSync],
+            );
+            async move {
+                let err = send_clipboard_sync_stream(
+                    c2,
+                    b"PC02",
+                    &endpoint("WinPC", DeviceType::Computer),
+                    &pc_id,
+                    &pc_trust,
+                    &phone_fp_2,
+                    "should not apply",
+                )
+                .await
+                .unwrap_err();
+                assert!(is_user_rejection(&err));
+            }
+        });
+        assert!(handle_session(s2, &phone_id, &phone_trust, &cfg_off)
+            .await
+            .unwrap()
+            .is_none());
+        sender_task_2.await.unwrap();
+
+        // Untrusted sender -> rejected by receiver.
+        let (c3, s3) = tokio::io::duplex(64 * 1024);
         let stranger_id = IdentityManager::ephemeral();
         let stranger_task = tokio::spawn(async move {
-            let mut outbound = OutboundSession::new(c2, ReceiverAuthenticationPolicy::None);
+            let mut outbound = OutboundSession::new(c3, ReceiverAuthenticationPolicy::None);
             outbound
                 .connect(
                     b"BAD1",
@@ -984,12 +1660,263 @@ mod tests {
             outbound.send_transfer_setup_frame(&intro).await.unwrap();
             assert!(outbound.wait_for_transfer_response().await.is_err());
         });
+        let empty_trust = TrustStore::in_memory();
+        assert!(handle_session(s3, &phone_id, &empty_trust, &cfg_on)
+            .await
+            .unwrap()
+            .is_none());
+        stranger_task.await.unwrap();
+    }
 
-        let phone_trust_empty = TrustStore::in_memory();
-        let res = handle_session(s2, &phone_id, &phone_trust_empty, PairingMode::Disabled)
+    #[tokio::test]
+    async fn pin_verified_file_transfer_persists_trust_and_auto_accepts_next_send() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-file-xfer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("big.bin");
+        // > 512 KiB so outbound exercises multi-chunk streaming + EOF.
+        let payload: Vec<u8> = (0..(FILE_CHUNK_SIZE + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let phone_id = IdentityManager::ephemeral();
+        let phone_fp = phone_id.key_id_hex();
+        let pc_id = IdentityManager::ephemeral();
+        let pc_trust = TrustStore::in_memory();
+        let (cfg, mut consent_rx) = test_config(PairingMode::Disabled, true, dst_dir.clone());
+
+        // First transfer: untrusted -> prompt shown with PIN and allows_trust=true.
+        let (c1, s1) = tokio::io::duplex(256 * 1024);
+        let src_1 = src_file.clone();
+        let sender_1 = tokio::spawn({
+            let phone_id = IdentityManager::from_signing_key(phone_id.signing_key().clone());
+            async move {
+                send_files_stream(
+                    c1,
+                    b"FL01",
+                    &endpoint("Pixel 9", DeviceType::Phone),
+                    &phone_id,
+                    &TrustStore::in_memory(),
+                    &[src_1],
+                )
+                .await
+                .unwrap()
+            }
+        });
+
+        let approver = tokio::spawn(async move {
+            let req = consent_rx.recv().await.expect("consent prompt received");
+            assert_eq!(req.device_name, "Pixel 9");
+            assert!(req.allows_trust);
+            assert_eq!(req.pin_code.len(), 4);
+            req.response_tx
+                .send(ConsentDecision {
+                    accept: true,
+                    trust_device: true,
+                })
+                .unwrap();
+            req.pin_code
+        });
+
+        let ev1 = handle_session(s1, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .unwrap();
+        let shown_pin = approver.await.unwrap();
+        let sender_pin = sender_1.await.unwrap();
+        assert_eq!(shown_pin, sender_pin);
+        assert!(pc_trust.find_trusted_key_hex(&phone_fp).is_some());
+
+        match ev1 {
+            IncomingEvent::FileTransferComplete {
+                sender_name,
+                saved_files,
+            } => {
+                assert_eq!(sender_name, "Pixel 9");
+                assert_eq!(saved_files.len(), 1);
+                assert_eq!(std::fs::read(&saved_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected FileTransferComplete, got {other:?}"),
+        }
+
+        // Second transfer from same trusted peer: auto-accepted without prompting.
+        let (c2, s2) = tokio::io::duplex(256 * 1024);
+        let (cfg2, mut consent_rx2) = test_config(PairingMode::Disabled, true, dst_dir);
+        let sender_2 = tokio::spawn(async move {
+            send_files_stream(
+                c2,
+                b"FL02",
+                &endpoint("Pixel 9", DeviceType::Phone),
+                &phone_id,
+                &TrustStore::in_memory(),
+                &[src_file],
+            )
             .await
             .unwrap();
-        assert!(res.is_none());
-        stranger_task.await.unwrap();
+        });
+        let ev2 = handle_session(s2, &pc_id, &pc_trust, &cfg2)
+            .await
+            .unwrap()
+            .unwrap();
+        sender_2.await.unwrap();
+        assert!(consent_rx2.try_recv().is_err());
+        match ev2 {
+            IncomingEvent::FileTransferComplete { saved_files, .. } => {
+                assert_eq!(saved_files.len(), 1);
+                assert_eq!(saved_files[0].file_name().unwrap(), "big (1).bin");
+                assert_eq!(std::fs::read(&saved_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected FileTransferComplete, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inbound_text_url_and_wifi_transfers_work_with_consent() {
+        let pc_id = IdentityManager::ephemeral();
+        let phone_id = IdentityManager::ephemeral();
+        let pc_trust = TrustStore::in_memory();
+        pc_trust.add_trusted(
+            &phone_id.public_certificate().unwrap(),
+            &device("Pixel", DeviceType::Phone),
+            &[],
+        );
+        let (cfg, _rx) = test_config(PairingMode::Disabled, true, std::env::temp_dir());
+
+        // Plain text.
+        let (ct, st) = tokio::io::duplex(64 * 1024);
+        let task_t = tokio::spawn({
+            let phone_id = IdentityManager::from_signing_key(phone_id.signing_key().clone());
+            async move {
+                send_text_stream(
+                    ct,
+                    b"TX01",
+                    &endpoint("Pixel", DeviceType::Phone),
+                    &phone_id,
+                    &TrustStore::in_memory(),
+                    "hello text",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        match handle_session(st, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            IncomingEvent::ClipboardText { text, .. } => assert_eq!(text, "hello text"),
+            other => panic!("expected ClipboardText, got {other:?}"),
+        }
+        task_t.await.unwrap();
+
+        // URL transfer.
+        let (cu, su) = tokio::io::duplex(64 * 1024);
+        let task_u = tokio::spawn({
+            let phone_id = IdentityManager::from_signing_key(phone_id.signing_key().clone());
+            async move {
+                let mut outbound = OutboundSession::new(cu, ReceiverAuthenticationPolicy::None);
+                outbound
+                    .connect(
+                        b"UR01",
+                        &endpoint("Pixel", DeviceType::Phone),
+                        &phone_id,
+                        &TrustStore::in_memory(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let intro = SharingFrame {
+                    version: Some(sharing_frame::Version::V1 as i32),
+                    v1: Some(SharingV1Frame {
+                        r#type: Some(sharing_v1_frame::FrameType::Introduction as i32),
+                        introduction: Some(IntroductionFrame {
+                            text_metadata: vec![TextMetadata {
+                                text_title: Some("Example".into()),
+                                r#type: Some(text_metadata::Type::Url as i32),
+                                payload_id: Some(11),
+                                size: Some(19),
+                                id: Some(1),
+                                is_sensitive_text: Some(false),
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                };
+                outbound.send_transfer_setup_frame(&intro).await.unwrap();
+                outbound.wait_for_transfer_response().await.unwrap();
+                outbound
+                    .send_bytes_payload(11, b"https://example.com")
+                    .await
+                    .unwrap();
+            }
+        });
+        match handle_session(su, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            IncomingEvent::Url { url, .. } => assert_eq!(url, "https://example.com"),
+            other => panic!("expected Url, got {other:?}"),
+        }
+        task_u.await.unwrap();
+
+        // Wi-Fi credentials protobuf.
+        let (cw, sw) = tokio::io::duplex(64 * 1024);
+        let task_w = tokio::spawn(async move {
+            let mut outbound = OutboundSession::new(cw, ReceiverAuthenticationPolicy::None);
+            outbound
+                .connect(
+                    b"WF01",
+                    &endpoint("Pixel", DeviceType::Phone),
+                    &phone_id,
+                    &TrustStore::in_memory(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let creds = WifiCredentials {
+                password: Some("s3cr3t!".into()),
+                hidden_ssid: Some(false),
+            };
+            let creds_bytes = encode_message(&creds).unwrap();
+            let intro = SharingFrame {
+                version: Some(sharing_frame::Version::V1 as i32),
+                v1: Some(SharingV1Frame {
+                    r#type: Some(sharing_v1_frame::FrameType::Introduction as i32),
+                    introduction: Some(IntroductionFrame {
+                        wifi_credentials_metadata: vec![WifiCredentialsMetadata {
+                            ssid: Some("HomeWiFi".into()),
+                            security_type: None,
+                            payload_id: Some(22),
+                            id: Some(2),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            outbound.send_transfer_setup_frame(&intro).await.unwrap();
+            outbound.wait_for_transfer_response().await.unwrap();
+            outbound.send_bytes_payload(22, &creds_bytes).await.unwrap();
+        });
+        match handle_session(sw, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            IncomingEvent::WifiCredentials { ssid, password, .. } => {
+                assert_eq!(ssid, "HomeWiFi");
+                assert_eq!(password, "s3cr3t!");
+            }
+            other => panic!("expected WifiCredentials, got {other:?}"),
+        }
+        task_w.await.unwrap();
     }
 }

@@ -1235,6 +1235,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OutboundSession<S> {
         self.transport.send_transfer_setup_frame(frame).await
     }
 
+    pub async fn send_offline_frame(&mut self, frame: &OfflineFrame) -> Result<()> {
+        self.transport.send_offline_frame(frame).await
+    }
+
     pub async fn send_bytes_payload(&mut self, id: i64, data: &[u8]) -> Result<()> {
         self.transport.send_bytes_payload(id, data).await
     }

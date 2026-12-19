@@ -1,10 +1,12 @@
 //! Outbound clipboard sync coordinator.
 //!
-//! Mirrors `ClipboardSyncCoordinator.swift` from `leonboe1/QuickDrop`:
+//! Based on `ClipboardSyncCoordinator.swift` from `leonboe1/QuickDrop`, with
+//! `DeviceType::Computer` enabled by default (controlled by a tray toggle) so
+//! clipboard sync works across Windows, macOS, and Android.
 //!
 //! * Eligible targets must be discovered with a non-empty endpoint ID,
-//!   present in [`TrustStore`] with the `clipboard_sync` grant, advertise
-//!   `cliprecv1`, and not have `DeviceType::Computer`.
+//!   present in [`TrustStore`] with the `clipboard_sync` grant, and advertise
+//!   `cliprecv1`.
 //! * Targets are deduplicated by normalized key fingerprint and sorted by
 //!   display name.
 //! * At most one outbound transfer runs per fingerprint; rapid local copies
@@ -13,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,8 +38,11 @@ pub struct ClipboardSyncTarget {
     pub fingerprint: String,
 }
 
-/// Selects eligible trusted outbound clipboard sync targets, matching
-/// `ClipboardSyncCoordinator.nearbyTrustedClipboardTargets()`.
+/// Selects eligible trusted outbound clipboard sync targets.
+///
+/// Unlike macOS `ClipboardSyncCoordinator.swift:231`, `DeviceType::Computer`
+/// is permitted here so Windows ↔ Mac clipboard sync works out of the box when
+/// clipboard sync is enabled (echo prevention stops ping-pong loops).
 pub fn select_clipboard_targets(
     peers: &PeerRegistry,
     trust_store: &TrustStore,
@@ -58,9 +64,6 @@ pub fn select_clipboard_targets(
             continue;
         }
         if !peer.info.supports_clipboard_receive {
-            continue;
-        }
-        if peer.info.device_type == DeviceType::Computer {
             continue;
         }
         if !seen_fingerprints.insert(fingerprint.to_string()) {
@@ -88,6 +91,7 @@ struct SyncQueueState {
 /// fingerprint with latest-value coalescing.
 #[derive(Clone)]
 pub struct ClipboardSyncCoordinator {
+    enabled: Arc<AtomicBool>,
     state: Arc<Mutex<SyncQueueState>>,
     peers: Arc<RwLock<PeerRegistry>>,
     trust_store: Arc<TrustStore>,
@@ -98,6 +102,7 @@ pub struct ClipboardSyncCoordinator {
 
 impl ClipboardSyncCoordinator {
     pub fn new(
+        enabled: Arc<AtomicBool>,
         peers: Arc<RwLock<PeerRegistry>>,
         trust_store: Arc<TrustStore>,
         identity: Arc<IdentityManager>,
@@ -105,6 +110,7 @@ impl ClipboardSyncCoordinator {
         local_hostname: String,
     ) -> Self {
         Self {
+            enabled,
             state: Arc::new(Mutex::new(SyncQueueState::default())),
             peers,
             trust_store,
@@ -114,10 +120,14 @@ impl ClipboardSyncCoordinator {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
     /// Dispatches a local clipboard change to all currently eligible trusted
     /// clipboard-sync targets, queuing the latest value for any busy target.
     pub async fn on_local_clipboard_change(&self, text: String) {
-        if text.is_empty() {
+        if !self.is_enabled() || text.is_empty() {
             return;
         }
         let targets = {
@@ -349,8 +359,12 @@ mod tests {
         ));
 
         let targets = select_clipboard_targets(&peers, &trust);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].fingerprint, phone_fp);
+        assert_eq!(targets.len(), 2);
+        let fps: Vec<&str> = targets.iter().map(|t| t.fingerprint.as_str()).collect();
+        assert!(fps.contains(&phone_fp.as_str()));
+        assert!(fps.contains(&mac_fp.as_str()));
+        assert_eq!(targets[0].display_name, "A-Pixel");
+        assert_eq!(targets[1].display_name, "MacBook");
     }
 
     #[test]
