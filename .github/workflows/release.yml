@@ -56,6 +56,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') || startsWith(github.ref_name, 'v0.') }}
+          make_latest: ${{ (contains(github.ref_name, '-') || startsWith(github.ref_name, 'v0.')) && 'false' || 'true' }}
           generate_release_notes: true
           files: |
             dist/QuickDrop-Setup.exe
