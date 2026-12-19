@@ -1,0 +1,119 @@
+# Technical Reference
+
+Implementation details, CLI flags, configuration, verification, and build instructions for **QuickDrop for Windows**. For user installation and pairing steps, see [README.md](README.md).
+
+---
+
+## Feature & protocol status
+
+| Feature | State | Notes |
+| --- | --- | --- |
+| mDNS discovery (`_FC9F5ED42C8A._tcp.local.`) | Working | Dual-stack IPv4/IPv6 listener, persistent `endpoint_id` & preferred port, graceful unregister |
+| UKEY2 + `SecureMessage` encryption | Working | Verified live against Android QuickDrop & macOS QuickDrop |
+| PIN-verified trust & auto-accept | Working | Persisted with DPAPI protection in `%APPDATA%\QuickDrop\trusted_devices.bin` |
+| File transfers (inbound & outbound) | Working | Streams to `.part` temp files with filename sanitization, collision numbering, and atomic rename |
+| Text, URL & Wi-Fi credential transfers | Working | Safe `http`/`https` check before opening URLs; Wi-Fi passwords copied without logging plaintext |
+| QR pairing (`clipboard_sync` / `notification_sync`) | Working | Enabled by default with a DPI-aware Win32 GDI QR popup (one active session, 2-min timeout); closes on success, failure, cancel, or timeout |
+| Notification mirroring (Android → Windows) | Working | Native Windows toast via `QuickDrop.Windows` AppUserModelID + deduplication |
+| Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + latest-value coalescing |
+| Windows system tray UI | Working | Background menu with native PIN consent & QR dialogs, peer send submenu, and settings toggles |
+
+---
+
+## Verify downloads (SHA-256)
+
+Each GitHub Release attaches `.sha256` checksum files alongside both executables:
+
+```powershell
+# Installer
+Get-FileHash .\QuickDrop-Setup.exe -Algorithm SHA256
+Get-Content .\QuickDrop-Setup.exe.sha256
+
+# Portable binary
+Get-FileHash .\quickdrop-win-portable.exe -Algorithm SHA256
+Get-Content .\quickdrop-win-portable.exe.sha256
+```
+
+---
+
+## CLI options (developer / headless use)
+
+Release builds hide the console window (`windows_subsystem = "windows"`), so run interactive CLI flows via `cargo run -- ...` or a debug build:
+
+```powershell
+# Headless terminal daemon with stdin [a]/[t]/[d] consent prompts and terminal QR fallback
+cargo run -- --no-tray
+cargo run -- --console
+
+# Disable inbound QR pairing requests for a single session
+cargo run -- --no-pair
+
+# Force QR pairing acceptance with an optional use-case filter
+cargo run -- --pair clipboard_sync
+cargo run -- --pair notification_sync
+
+# Pair outbound with a peer that displays a QR code
+cargo run -- --pair-with "PEER_NAME" --use-case clipboard_sync
+
+# Send a file or plain text directly and exit
+cargo run -- --send "C:\path\to\file.jpg" --to "Pixel"
+cargo run -- --send-text "hello from windows" --to "Pixel"
+```
+
+Short-lived outbound CLI commands (`--send`, `--send-text`, `--pair-with`) use browse-only mDNS and never advertise a local service.
+
+---
+
+## Data, settings, and logs
+
+All user state lives under `%APPDATA%\QuickDrop\`:
+
+| File | Purpose |
+| --- | --- |
+| `identity.bin` | DPAPI-protected P-256 device identity key |
+| `trusted_devices.bin` | DPAPI-protected trusted peer certificates & feature grants |
+| `endpoint_id.txt` | Persistent 4-character Quick Share endpoint ID |
+| `listen_port.txt` | Last bound TCP port (reused on restart to avoid stale mDNS caches) |
+| `settings.json` | Persistent toggles & download folder |
+| `quickdrop-win.log` | Runtime log (rotated to `.prev` past 2 MiB; set `RUST_LOG=quickdrop_win=trace,info` for verbose output) |
+
+Default `settings.json`:
+
+```json
+{
+  "clipboard_sync_enabled": true,
+  "clipboard_sync_computers": true,
+  "notification_sync_enabled": true,
+  "auto_accept_trusted": true,
+  "allow_pairing_requests": true,
+  "download_dir": "C:\\Users\\<You>\\Downloads\\QuickDrop"
+}
+```
+
+Unknown keys in `settings.json` are silently ignored for forward/backward compatibility.
+
+---
+
+## Build from source
+
+Requires stable Rust (MSVC toolchain) on Windows (MSRV `1.94`). `protoc` is vendored via `protoc-bin-vendored`.
+
+```powershell
+git clone https://github.com/Unknown-Geek/QuickDrop-Win.git
+cd QuickDrop-Win
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release --locked
+```
+
+The optimized binary (`lto = true`, `strip = true`, embedded icon and version info) is written to `target\release\quickdrop-win.exe`.
+
+To build the per-user Inno Setup installer locally (requires Inno Setup 6):
+
+```powershell
+iscc /DMyAppVersion=0.1.1 installer\quickdrop.iss
+```
+
+Tagging `v*` triggers `.github/workflows/release.yml`, which builds and attaches `QuickDrop-Setup.exe`, `quickdrop-win-portable.exe`, and their `.sha256` files automatically (marking `v0.*` and `-*` tags as pre-releases).

@@ -1,15 +1,20 @@
 How to pair your phone with QuickDrop for Windows
 --------------------------------------------------
 
-1. When Windows Defender Firewall prompts on first launch, allow QuickDrop
+1. Install "QuickDrop for Android" on your phone from Google Play:
+   https://play.google.com/store/apps/details?id=com.leonboettger.quickdrop
+   (Google's built-in Quick Share only handles basic transfers; notification
+   mirroring and clipboard sync require the QuickDrop Android app.)
+
+2. When Windows Defender Firewall prompts on first launch, allow QuickDrop
    on Private networks only (do not enable Public networks).
 
-2. Make sure your Android phone and Windows PC are on the same Wi-Fi network.
+3. Make sure your Android phone and Windows PC are on the same Wi-Fi network.
 
-3. Open QuickDrop on your phone, tap this PC's name, and start
+4. Open QuickDrop on your phone, tap this PC's name, and start
    Notification Sync or Clipboard Sync pairing.
 
-4. A QR code popup will appear automatically on your Windows screen — scan it
+5. A QR code popup will appear automatically on your Windows screen - scan it
    with your phone to finish pairing (the popup expires after 2 minutes).
 
 Tip: You can also send a file or text from your phone first and click
