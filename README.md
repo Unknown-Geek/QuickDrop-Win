@@ -30,13 +30,13 @@ A lightweight, native Rust Windows daemon and system tray app that speaks Google
 
 ## Install
 
-1. Download **`QuickDrop-Setup.exe`** (recommended per-user installer) or **`quickdrop-win.exe`** (portable) along with its `.sha256` file from the [Releases](https://github.com/Unknown-Geek/QuickDrop-Win/releases) page.
+1. Download **`QuickDrop-Setup.exe`** (recommended per-user installer) or **`quickdrop-win-portable.exe`** (portable standalone binary) along with its `.sha256` file from the [Releases](https://github.com/Unknown-Geek/QuickDrop-Win/releases) page.
 2. *(Recommended)* Verify the SHA-256 checksum in PowerShell:
    ```powershell
    Get-FileHash .\QuickDrop-Setup.exe -Algorithm SHA256
    Get-Content .\QuickDrop-Setup.exe.sha256
    ```
-3. Run **`QuickDrop-Setup.exe`** (installs per-user to `%LOCALAPPDATA%\Programs\QuickDrop` with no admin prompt, creates the Start Menu shortcut with `AppUserModelID = QuickDrop.Windows`, and optionally adds Desktop / Start-with-Windows shortcuts). If using the portable `quickdrop-win.exe`, move it to a permanent folder before launching it so the Start Menu shortcut it registers points to the final location.
+3. Run **`QuickDrop-Setup.exe`** (installs per-user to `%LOCALAPPDATA%\Programs\QuickDrop` with no admin prompt, creates the Start Menu shortcut with `AppUserModelID = QuickDrop.Windows`, and optionally adds Desktop / Start-with-Windows shortcuts). If using the portable **`quickdrop-win-portable.exe`**, move it to a permanent folder before launching it so the Start Menu shortcut it registers points to the final location.
 4. Launch **QuickDrop** — it runs quietly in the Windows system tray with no console window and ensures a per-user Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\QuickDrop.lnk`) exists so toast notifications display as **QuickDrop**.
 
 ### Windows Defender SmartScreen warning

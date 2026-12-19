@@ -45,8 +45,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\quickdrop-win.exe dist\quickdrop-win.exe
-          foreach ($name in @("quickdrop-win.exe", "QuickDrop-Setup.exe")) {
+          Copy-Item target\release\quickdrop-win.exe dist\quickdrop-win-portable.exe
+          foreach ($name in @("quickdrop-win-portable.exe", "QuickDrop-Setup.exe")) {
             $path = Join-Path "dist" $name
             $hash = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
             "$hash  $name" | Set-Content -NoNewline -Encoding ascii "$path.sha256"
@@ -60,6 +60,6 @@ jobs:
           files: |
             dist/QuickDrop-Setup.exe
             dist/QuickDrop-Setup.exe.sha256
-            dist/quickdrop-win.exe
-            dist/quickdrop-win.exe.sha256
+            dist/quickdrop-win-portable.exe
+            dist/quickdrop-win-portable.exe.sha256
 
