@@ -6,9 +6,21 @@
 //! `leonboe1/QuickDrop`.
 
 mod clipboard;
+mod crypto;
+mod endpoint_info;
+mod error;
+mod frame;
+mod identity;
 mod mdns;
+mod model;
 mod notify;
+mod pairing;
+mod proto;
 mod protocol;
+mod secure_message;
+mod storage;
+mod trust;
+mod ukey2;
 
 use anyhow::Result;
 use std::collections::HashMap;

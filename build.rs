@@ -1,0 +1,25 @@
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=proto");
+
+    let protoc = protoc_bin_vendored::protoc_bin_path()
+        .expect("vendored protoc is required to build QuickDrop's wire protocol");
+    std::env::set_var("PROTOC", protoc);
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let protos = [
+        "proto/device_to_device_messages.proto",
+        "proto/offline_wire_formats.proto",
+        "proto/securegcm.proto",
+        "proto/securemessage.proto",
+        "proto/sharing_enums.proto",
+        "proto/ukey.proto",
+        "proto/wire_format.proto",
+    ];
+
+    prost_build::Config::new()
+        .out_dir(out_dir)
+        .compile_protos(&protos, &["proto"])
+        .expect("failed to compile QuickDrop protobuf definitions");
+}

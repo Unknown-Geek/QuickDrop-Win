@@ -8,13 +8,24 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+aes = "0.8"
 anyhow = "1"
 arboard = { version = "3.4", default-features = false }
+base64 = "0.22"
 bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+hkdf = "0.12"
+hmac = "0.12"
 mdns-sd = "0.11"
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "arithmetic", "pkcs8", "std"] }
 prost = "0.13"
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -22,6 +33,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The original winrt-notification 0.5.1 (windows 0.24) crashes test binaries
 # built with rustc 1.100+ on Windows (STATUS_ACCESS_VIOLATION in vertdll.dll).
 tauri-winrt-notification = "0.8"
+# DPAPI is used to protect the long-term signing key and the trust store at
+# rest, matching the Keychain-backed storage of the macOS app.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+
+[build-dependencies]
+prost-build = "0.13"
+protoc-bin-vendored = "3"
 
 [profile.release]
 lto = "thin"

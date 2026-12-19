@@ -1,0 +1,430 @@
+#![allow(dead_code)] // Wired into NearbyConnection in Step 3+.
+
+//! Trusted device store and pending QR pairing confirmation.
+//!
+//! Mirrors `TrustStore.swift`: trusted certificates are keyed by the
+//! lowercase hex key ID and optionally carry feature grants
+//! (`notification_sync`, `clipboard_sync`). Pending pairing confirmations live
+//! in memory with a five minute TTL and are single-use.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::crypto::{hex_encode, sha256};
+use crate::error::{NearbyError, Result};
+use crate::model::{PairingUseCase, RemoteDeviceInfo};
+use crate::proto::nearby_sharing::PublicCertificate;
+use crate::storage;
+
+pub const PENDING_PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedCertificate {
+    pub device: RemoteDeviceInfo,
+    /// Milliseconds since the Unix epoch (matches Swift's `Date` encoding
+    /// semantics closely enough for display/sorting).
+    pub creation_date_ms: i64,
+    pub certificate_data: Vec<u8>,
+    pub granted_use_cases: HashSet<PairingUseCase>,
+}
+
+impl TrustedCertificate {
+    pub fn certificate(&self) -> Result<PublicCertificate> {
+        PublicCertificate::decode(self.certificate_data.as_slice())
+            .map_err(|_| NearbyError::protocol("stored certificate is corrupted"))
+    }
+
+    pub fn with_granted_use_case(&self, use_case: PairingUseCase) -> Self {
+        let mut next = self.clone();
+        next.granted_use_cases.insert(use_case);
+        next
+    }
+}
+
+struct PendingPairingTrust {
+    use_case: PairingUseCase,
+    pin_hash: Vec<u8>,
+    created_at: Instant,
+}
+
+pub struct TrustStore {
+    certificates: RwLock<HashMap<String, TrustedCertificate>>,
+    pending: Mutex<HashMap<String, PendingPairingTrust>>,
+    path: Option<PathBuf>,
+    changes: broadcast::Sender<()>,
+}
+
+impl TrustStore {
+    pub fn load(path: &Path) -> Result<Self> {
+        let certificates = if path.exists() {
+            let raw = std::fs::read(path).map_err(|e| {
+                NearbyError::InputOutput(format!("failed to read trust store: {e}"))
+            })?;
+            let plain = storage::unprotect(&raw)?;
+            serde_json::from_slice::<HashMap<String, TrustedCertificate>>(&plain)
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let (changes, _) = broadcast::channel(16);
+        Ok(Self {
+            certificates: RwLock::new(certificates),
+            pending: Mutex::new(HashMap::new()),
+            path: Some(path.to_path_buf()),
+            changes,
+        })
+    }
+
+    pub fn in_memory() -> Self {
+        let (changes, _) = broadcast::channel(16);
+        Self {
+            certificates: RwLock::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            path: None,
+            changes,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    fn notify_changed(&self) {
+        let _ = self.changes.send(());
+    }
+
+    fn persist(&self, certs: &HashMap<String, TrustedCertificate>) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let json = serde_json::to_vec(certs)
+            .map_err(|e| NearbyError::protocol(format!("failed to serialize trust store: {e}")))?;
+        let protected = storage::protect(&json)?;
+        storage::write_atomic(path, &protected)
+    }
+
+    pub fn find_trusted_key(&self, secret_id_hash: &[u8]) -> Option<Vec<u8>> {
+        let key = hex_encode(secret_id_hash);
+        self.certificates
+            .read()
+            .unwrap()
+            .get(&key)
+            .map(|cert| cert.certificate_data.clone())
+    }
+
+    pub fn trusted_certificate(&self, secret_id_hex: &str) -> Option<TrustedCertificate> {
+        let normalized = normalize_hex(secret_id_hex)?;
+        self.certificates.read().unwrap().get(&normalized).cloned()
+    }
+
+    pub fn trusted_certificates(&self) -> Vec<(String, TrustedCertificate)> {
+        let mut list: Vec<_> = self
+            .certificates
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        list.sort_by(|a, b| a.1.device.display_name().cmp(b.1.device.display_name()));
+        list
+    }
+
+    pub fn add_trusted(
+        &self,
+        certificate: &PublicCertificate,
+        device: &RemoteDeviceInfo,
+        granted_use_cases: &[PairingUseCase],
+    ) {
+        let Ok(certificate_data) = encode_certificate(certificate) else {
+            return;
+        };
+        let Some(secret_id) = certificate.secret_id.as_deref() else {
+            return;
+        };
+        let fingerprint = hex_encode(secret_id);
+        let mut certs = self.certificates.write().unwrap();
+        let existing_grants = certs
+            .get(&fingerprint)
+            .map(|c| c.granted_use_cases.clone())
+            .unwrap_or_default();
+        let mut grants = existing_grants;
+        grants.extend(granted_use_cases.iter().copied());
+
+        certs.insert(
+            fingerprint,
+            TrustedCertificate {
+                device: device.clone(),
+                creation_date_ms: now_ms(),
+                certificate_data,
+                granted_use_cases: grants,
+            },
+        );
+        if let Err(e) = self.persist(&certs) {
+            tracing::warn!("failed to persist trust store: {e}");
+        }
+        drop(certs);
+        self.notify_changed();
+    }
+
+    /// Stores a pending trust entry after the user accepted a QR pairing setup.
+    pub fn register_pending_pairing_trust(
+        &self,
+        secret_id_hex: &str,
+        pin_code: &str,
+        use_case: PairingUseCase,
+    ) {
+        let Some(normalized) = normalize_hex(secret_id_hex) else {
+            return;
+        };
+        let trimmed_pin = pin_code.trim();
+        if trimmed_pin.is_empty() {
+            return;
+        }
+        let pin_hash = sha256(trimmed_pin.as_bytes()).to_vec();
+        self.pending.lock().unwrap().insert(
+            normalized,
+            PendingPairingTrust {
+                use_case,
+                pin_hash,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Consumes a pending pairing entry (single use, even on mismatch) and
+    /// validates its TTL, use case and pin hash.
+    pub fn confirm_pending_pairing_trust(
+        &self,
+        secret_id_hex: &str,
+        use_case: PairingUseCase,
+        pin_hash: &[u8],
+    ) -> bool {
+        let Some(normalized) = normalize_hex(secret_id_hex) else {
+            return false;
+        };
+        if pin_hash.is_empty() {
+            return false;
+        }
+        let Some(pending) = self.pending.lock().unwrap().remove(&normalized) else {
+            return false;
+        };
+        if pending.created_at.elapsed() > PENDING_PAIRING_TTL {
+            return false;
+        }
+        if pending.use_case != use_case {
+            return false;
+        }
+        pending.pin_hash == pin_hash
+    }
+
+    pub fn clear_pending_pairing_trust(&self, secret_id_hex: &str) {
+        if let Some(normalized) = normalize_hex(secret_id_hex) {
+            self.pending.lock().unwrap().remove(&normalized);
+        }
+    }
+
+    pub fn grant_use_case(&self, use_case: PairingUseCase, secret_id_hex: &str) {
+        let Some(normalized) = normalize_hex(secret_id_hex) else {
+            return;
+        };
+        let mut certs = self.certificates.write().unwrap();
+        let Some(existing) = certs.get(&normalized).cloned() else {
+            return;
+        };
+        certs.insert(normalized, existing.with_granted_use_case(use_case));
+        if let Err(e) = self.persist(&certs) {
+            tracing::warn!("failed to persist trust store: {e}");
+        }
+        drop(certs);
+        self.notify_changed();
+    }
+
+    pub fn has_use_case_grant(
+        &self,
+        use_case: PairingUseCase,
+        secret_id_hex: Option<&str>,
+    ) -> bool {
+        let Some(normalized) = secret_id_hex.and_then(normalize_hex) else {
+            return false;
+        };
+        self.certificates
+            .read()
+            .unwrap()
+            .get(&normalized)
+            .is_some_and(|c| c.granted_use_cases.contains(&use_case))
+    }
+
+    pub fn remove_trusted(&self, secret_id_hex: &str) {
+        let Some(normalized) = normalize_hex(secret_id_hex) else {
+            return;
+        };
+        let mut certs = self.certificates.write().unwrap();
+        if certs.remove(&normalized).is_some() {
+            if let Err(e) = self.persist(&certs) {
+                tracing::warn!("failed to persist trust store: {e}");
+            }
+            drop(certs);
+            self.notify_changed();
+        }
+    }
+}
+
+pub fn encode_certificate(certificate: &PublicCertificate) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(certificate.encoded_len());
+    certificate
+        .encode(&mut buf)
+        .map_err(|e| NearbyError::protocol(format!("failed to encode certificate: {e}")))?;
+    Ok(buf)
+}
+
+fn normalize_hex(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DeviceType;
+
+    fn device() -> RemoteDeviceInfo {
+        RemoteDeviceInfo::new(
+            Some("Phone".into()),
+            Some(DeviceType::Phone),
+            None,
+            true,
+            None,
+            false,
+            false,
+        )
+    }
+
+    fn cert(id: u8) -> PublicCertificate {
+        PublicCertificate {
+            secret_id: Some(vec![id; 6]),
+            public_key: Some(vec![1, 2, 3]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn add_find_and_remove_trusted_certificate() {
+        let store = TrustStore::in_memory();
+        let cert = cert(0xaa);
+        store.add_trusted(&cert, &device(), &[]);
+        let key = store.find_trusted_key(&[0xaa; 6]).unwrap();
+        assert_eq!(key, encode_certificate(&cert).unwrap());
+        assert!(store.trusted_certificate(&"AA".repeat(6)).is_some());
+        store.remove_trusted(&"aa".repeat(6));
+        assert!(store.find_trusted_key(&[0xaa; 6]).is_none());
+    }
+
+    #[test]
+    fn grants_are_merged_and_preserved_on_re_add() {
+        let store = TrustStore::in_memory();
+        let cert = cert(0xbb);
+        store.add_trusted(&cert, &device(), &[]);
+        let id = "bb".repeat(6);
+        assert!(!store.has_use_case_grant(PairingUseCase::ClipboardSync, Some(&id)));
+        store.grant_use_case(PairingUseCase::ClipboardSync, &id);
+        assert!(store.has_use_case_grant(PairingUseCase::ClipboardSync, Some(&id)));
+        assert!(!store.has_use_case_grant(PairingUseCase::NotificationSync, Some(&id)));
+        store.add_trusted(&cert, &device(), &[PairingUseCase::NotificationSync]);
+        assert!(store.has_use_case_grant(PairingUseCase::ClipboardSync, Some(&id)));
+        assert!(store.has_use_case_grant(PairingUseCase::NotificationSync, Some(&id)));
+        assert!(!store.has_use_case_grant(PairingUseCase::ClipboardSync, None));
+        assert!(!store.has_use_case_grant(PairingUseCase::ClipboardSync, Some("unknown")));
+    }
+
+    #[test]
+    fn pending_pairing_is_single_use_and_validates_inputs() {
+        let store = TrustStore::in_memory();
+        let id = "cc".repeat(6);
+        let token = "pairing-token";
+        store.register_pending_pairing_trust(&id, token, PairingUseCase::ClipboardSync);
+        let pin_hash = sha256(token.as_bytes());
+        // Wrong use case consumes the entry.
+        assert!(!store.confirm_pending_pairing_trust(
+            &id,
+            PairingUseCase::NotificationSync,
+            &pin_hash
+        ));
+        assert!(!store.confirm_pending_pairing_trust(
+            &id,
+            PairingUseCase::ClipboardSync,
+            &pin_hash
+        ));
+
+        // Wrong pin also consumes.
+        store.register_pending_pairing_trust(&id, token, PairingUseCase::ClipboardSync);
+        assert!(!store.confirm_pending_pairing_trust(
+            &id,
+            PairingUseCase::ClipboardSync,
+            &sha256(b"wrong")
+        ));
+        assert!(!store.confirm_pending_pairing_trust(
+            &id,
+            PairingUseCase::ClipboardSync,
+            &pin_hash
+        ));
+
+        // Correct confirmation succeeds once.
+        store.register_pending_pairing_trust(
+            &id,
+            &format!("  {token}  "),
+            PairingUseCase::ClipboardSync,
+        );
+        assert!(store.confirm_pending_pairing_trust(&id, PairingUseCase::ClipboardSync, &pin_hash));
+        assert!(!store.confirm_pending_pairing_trust(
+            &id,
+            PairingUseCase::ClipboardSync,
+            &pin_hash
+        ));
+    }
+
+    #[test]
+    fn clear_pending_pairing_trust_discards_entry() {
+        let store = TrustStore::in_memory();
+        let id = "dd".repeat(6);
+        store.register_pending_pairing_trust(&id, "tok", PairingUseCase::NotificationSync);
+        store.clear_pending_pairing_trust(&id);
+        assert!(!store.confirm_pending_pairing_trust(
+            &id,
+            PairingUseCase::NotificationSync,
+            &sha256(b"tok")
+        ));
+    }
+
+    #[test]
+    fn persistence_round_trip() {
+        let dir = std::env::temp_dir().join(format!("quickdrop-trust-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trusted.bin");
+        {
+            let store = TrustStore::load(&path).unwrap();
+            store.add_trusted(&cert(0xee), &device(), &[PairingUseCase::ClipboardSync]);
+        }
+        let loaded = TrustStore::load(&path).unwrap();
+        assert!(loaded.has_use_case_grant(PairingUseCase::ClipboardSync, Some(&"ee".repeat(6))));
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(&raw[..4], b"QDP1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

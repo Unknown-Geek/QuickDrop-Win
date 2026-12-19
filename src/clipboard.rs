@@ -78,14 +78,10 @@ impl ClipboardManager {
                 }
             };
 
+            let mut baseline_pending = true;
             loop {
                 match clipboard.get_text() {
                     Ok(current) => {
-                        if current.is_empty() {
-                            std::thread::sleep(POLL_INTERVAL);
-                            continue;
-                        }
-
                         let changed = {
                             let mut last = match last_text.lock() {
                                 Ok(last) => last,
@@ -94,12 +90,7 @@ impl ClipboardManager {
                                     return;
                                 }
                             };
-                            if current == *last {
-                                false
-                            } else {
-                                *last = current.clone();
-                                true
-                            }
+                            record_observed_text(&mut last, &current, &mut baseline_pending)
                         };
 
                         if changed {
@@ -111,9 +102,14 @@ impl ClipboardManager {
                             }
                         }
                     }
+                    Err(arboard::Error::ContentNotAvailable) => {
+                        // Clipboard is empty or holds non-text content; baseline
+                        // is established so the next copied text broadcasts.
+                        baseline_pending = false;
+                    }
                     Err(e) => {
-                        // Empty clipboard or a transient sharing violation; both
-                        // are expected and simply retried on the next tick.
+                        // Transient sharing violation; retry on the next tick
+                        // (keeping `baseline_pending` intact if still starting).
                         tracing::trace!("clipboard read skipped: {e}");
                     }
                 }
@@ -127,6 +123,30 @@ impl ClipboardManager {
 impl Default for ClipboardManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Updates `last_text` with the latest observed clipboard value and returns
+/// `true` if it should be broadcast to peers. The first observation only seeds
+/// the baseline so pre-existing clipboard contents at startup are not sent.
+fn record_observed_text(
+    last_text: &mut String,
+    current: &str,
+    baseline_pending: &mut bool,
+) -> bool {
+    let was_baseline = std::mem::replace(baseline_pending, false);
+    if current.is_empty() {
+        return false;
+    }
+    if was_baseline && last_text.is_empty() {
+        *last_text = current.to_string();
+        return false;
+    }
+    if current == last_text.as_str() {
+        false
+    } else {
+        *last_text = current.to_string();
+        true
     }
 }
 
@@ -170,5 +190,48 @@ mod tests {
         // early without opening the clipboard (which would fail in CI).
         *manager.last_text.lock().unwrap() = "hello".to_string();
         manager.apply_remote_text("hello").unwrap();
+    }
+
+    #[test]
+    fn initial_clipboard_text_seeds_baseline_without_broadcast() {
+        let mut last = String::new();
+        let mut baseline_pending = true;
+
+        assert!(!record_observed_text(
+            &mut last,
+            "existing text",
+            &mut baseline_pending
+        ));
+        assert_eq!(last, "existing text");
+        assert!(!baseline_pending);
+
+        // Same text remains suppressed.
+        assert!(!record_observed_text(
+            &mut last,
+            "existing text",
+            &mut baseline_pending
+        ));
+        // Subsequent change broadcasts.
+        assert!(record_observed_text(
+            &mut last,
+            "new copy",
+            &mut baseline_pending
+        ));
+        assert_eq!(last, "new copy");
+    }
+
+    #[test]
+    fn empty_baseline_allows_first_non_empty_copy() {
+        let mut last = String::new();
+        let mut baseline_pending = true;
+
+        assert!(!record_observed_text(&mut last, "", &mut baseline_pending));
+        assert!(!baseline_pending);
+        assert!(record_observed_text(
+            &mut last,
+            "first copy",
+            &mut baseline_pending
+        ));
+        assert_eq!(last, "first copy");
     }
 }
