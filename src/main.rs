@@ -21,6 +21,7 @@ mod notify;
 mod pairing;
 mod proto;
 mod protocol;
+mod qr_window;
 mod secure_message;
 mod settings;
 mod shortcut;
@@ -592,7 +593,7 @@ async fn run_daemon(
         PairingMode::Disabled
     )));
     let active_pairing = pairing::ActivePairingGuard::default();
-    let active_qr_window: Arc<Mutex<Option<(u64, ui_win::QrWindowHandle)>>> =
+    let active_qr_window: Arc<Mutex<Option<(u64, qr_window::QrWindowHandle)>>> =
         Arc::new(Mutex::new(None));
 
     let port_path = storage::app_data_dir().join("listen_port.txt");
@@ -1018,16 +1019,16 @@ async fn run_daemon(
                                 use_case.raw_value()
                             );
                             if use_gui_qr {
-                                if let Some(bitmap) = pairing::render_qr_bitmap(&uri, 280) {
+                                if let Some(matrix) = pairing::build_qr_matrix(&uri) {
                                     let active_pairing_cancel = active_pairing_conn.clone();
                                     let active_qr_cancel = active_qr_conn.clone();
                                     let trust_cancel = trust_for_qr.clone();
-                                    let handle = ui_win::show_qr_window(
-                                        ui_win::QrPopupRequest {
+                                    let handle = qr_window::show_qr_window(
+                                        qr_window::QrPopupRequest {
                                             device_name,
                                             use_case,
                                             pin_code,
-                                            bitmap,
+                                            matrix,
                                         },
                                         move || {
                                             if active_pairing_cancel
@@ -1038,7 +1039,10 @@ async fn run_daemon(
                                                 );
                                             }
                                             if let Ok(mut slot) = active_qr_cancel.lock() {
-                                                if slot.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                                                if slot
+                                                    .as_ref()
+                                                    .is_some_and(|(id, _)| *id == session_id)
+                                                {
                                                     *slot = None;
                                                 }
                                             }
@@ -1049,7 +1053,7 @@ async fn run_daemon(
                                     }
                                 } else {
                                     active_pairing_conn.cancel(session_id, &trust_for_qr);
-                                    tracing::warn!("failed to render pairing QR bitmap");
+                                    tracing::warn!("failed to render pairing QR matrix");
                                 }
                             } else {
                                 println!(
@@ -1087,6 +1091,22 @@ async fn run_daemon(
                                     use_case.raw_value()
                                 );
                             }
+                        }
+                        Ok(Some(IncomingEvent::PairingFailed {
+                            device_name,
+                            reason,
+                        })) => {
+                            if let Some((_, handle)) =
+                                active_qr_conn.lock().ok().and_then(|mut slot| slot.take())
+                            {
+                                handle.close();
+                            }
+                            tracing::warn!("pairing failed with {device_name}: {reason}");
+                            notify::try_show_status_notification(
+                                "Pairing failed",
+                                &device_name,
+                                reason,
+                            );
                         }
                         Ok(Some(IncomingEvent::FileTransferComplete { sender_name, saved_files })) => {
                             let summary = if saved_files.len() == 1 {

@@ -115,6 +115,10 @@ pub enum IncomingEvent {
         fingerprint: String,
         use_case: PairingUseCase,
     },
+    PairingFailed {
+        device_name: String,
+        reason: &'static str,
+    },
     FileTransferComplete {
         sender_name: String,
         saved_files: Vec<PathBuf>,
@@ -636,8 +640,12 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
                 tracing::warn!(
                     "rejecting pairing confirmation from {device_name}: certificate changed"
                 );
+                config.active_pairing.complete_for_peer(&secret_id_hex);
                 reject_and_close(session, SharingResponseStatus::Reject).await;
-                return Ok(None);
+                return Ok(Some(IncomingEvent::PairingFailed {
+                    device_name: device_name.to_string(),
+                    reason: "Device certificate changed",
+                }));
             }
         }
 
@@ -645,8 +653,12 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
             tracing::warn!(
                 "rejecting pairing confirmation from {device_name}: token mismatch or expired"
             );
+            config.active_pairing.complete_for_peer(&secret_id_hex);
             reject_and_close(session, SharingResponseStatus::Reject).await;
-            return Ok(None);
+            return Ok(Some(IncomingEvent::PairingFailed {
+                device_name: device_name.to_string(),
+                reason: "Pairing token mismatch or expired",
+            }));
         }
 
         if existing_trusted.is_some() {
@@ -1543,6 +1555,72 @@ mod tests {
         let res = handle_session(s, &pc_id, &pc_trust, &cfg).await.unwrap();
         assert!(res.is_none());
         client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_confirmation_failure_emits_pairing_failed_and_clears_slot() {
+        let phone_id = IdentityManager::ephemeral();
+        let pc_id = IdentityManager::ephemeral();
+        let pc_trust = TrustStore::in_memory();
+        let (cfg, _rx) = test_config(PairingMode::Any, true, std::env::temp_dir());
+
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let phone_ep = endpoint("My Pixel", DeviceType::Phone);
+        let phone_ep_1 = phone_ep.clone();
+        let t1 = tokio::spawn({
+            let phone_id = IdentityManager::from_signing_key(phone_id.signing_key().clone());
+            async move {
+                send_pairing_setup_stream(
+                    c1,
+                    b"PF01",
+                    &phone_ep_1,
+                    &phone_id,
+                    &TrustStore::in_memory(),
+                    PairingUseCase::NotificationSync,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let _setup = handle_session(s1, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .unwrap();
+        t1.await.unwrap();
+        assert!(cfg.active_pairing.active_id().is_some());
+
+        let bogus_uri = pairing::qr_payload(
+            "wrong-token-value-1234",
+            &pc_id.key_id_hex(),
+            PairingUseCase::NotificationSync,
+        );
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let t2 = tokio::spawn(async move {
+            let err = send_pairing_confirmation_stream(
+                c2,
+                b"PF01",
+                &phone_ep,
+                &phone_id,
+                &TrustStore::in_memory(),
+                device("WinPC", DeviceType::Computer),
+                &bogus_uri,
+            )
+            .await
+            .unwrap_err();
+            assert!(is_user_rejection(&err));
+        });
+        match handle_session(s2, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            IncomingEvent::PairingFailed { device_name, .. } => {
+                assert_eq!(device_name, "My Pixel");
+            }
+            other => panic!("expected PairingFailed, got {other:?}"),
+        }
+        assert_eq!(cfg.active_pairing.active_id(), None);
+        t2.await.unwrap();
     }
 
     #[tokio::test]

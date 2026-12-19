@@ -158,49 +158,30 @@ impl ActivePairingGuard {
     }
 }
 
-/// Crisp nearest-neighbor 32-bit BGRA QR bitmap with a 4-module white quiet zone.
+/// Boolean QR module matrix rendered directly via Win32 GDI `FillRect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QrBitmap {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
+pub struct QrMatrix {
+    pub width: usize,
+    pub modules: Vec<bool>,
 }
 
-/// Renders `payload` as a high-contrast black-on-white BGRA bitmap scaled by an
-/// exact integer factor so every QR module stays razor-sharp (`>= min_size_px`).
-pub fn render_qr_bitmap(payload: &str, min_size_px: u32) -> Option<QrBitmap> {
-    let code = QrCode::new(payload.as_bytes()).ok()?;
-    let modules = code.width() as u32;
-    let quiet = 4u32;
-    let total_modules = modules + quiet * 2;
-    let scale = min_size_px.max(1).div_ceil(total_modules).max(1);
-    let size = total_modules * scale;
+impl QrMatrix {
+    pub fn is_dark(&self, x: usize, y: usize) -> bool {
+        x < self.width && y < self.width && self.modules[y * self.width + x]
+    }
+}
 
-    let mut bgra = vec![255u8; (size * size * 4) as usize];
-    for my in 0..modules {
-        for mx in 0..modules {
-            if code[(mx as usize, my as usize)] == Color::Dark {
-                let start_x = (mx + quiet) * scale;
-                let start_y = (my + quiet) * scale;
-                for dy in 0..scale {
-                    let row = (start_y + dy) * size * 4;
-                    for dx in 0..scale {
-                        let idx = (row + (start_x + dx) * 4) as usize;
-                        bgra[idx] = 0;
-                        bgra[idx + 1] = 0;
-                        bgra[idx + 2] = 0;
-                        bgra[idx + 3] = 255;
-                    }
-                }
-            }
+/// Builds a boolean QR module matrix for `payload`.
+pub fn build_qr_matrix(payload: &str) -> Option<QrMatrix> {
+    let code = QrCode::new(payload.as_bytes()).ok()?;
+    let width = code.width();
+    let mut modules = Vec::with_capacity(width * width);
+    for y in 0..width {
+        for x in 0..width {
+            modules.push(code[(x, y)] == Color::Dark);
         }
     }
-
-    Some(QrBitmap {
-        width: size,
-        height: size,
-        bgra,
-    })
+    Some(QrMatrix { width, modules })
 }
 
 pub fn generate_token() -> String {
@@ -358,20 +339,19 @@ mod tests {
     }
 
     #[test]
-    fn qr_bitmap_is_square_high_contrast_with_white_quiet_zone() {
+    fn qr_matrix_is_square_and_contains_dark_and_light_modules() {
         let payload = qr_payload(
             &generate_token(),
             "aabbccddeeff",
             PairingUseCase::NotificationSync,
         );
-        let bmp = render_qr_bitmap(&payload, 280).unwrap();
-        assert_eq!(bmp.width, bmp.height);
-        assert!(bmp.width >= 280);
-        assert_eq!(bmp.bgra.len(), (bmp.width * bmp.height * 4) as usize);
-        // Corner pixel is inside the white quiet zone.
-        assert_eq!(&bmp.bgra[0..4], &[255, 255, 255, 255]);
-        // Must contain pure black modules.
-        assert!(bmp.bgra.chunks_exact(4).any(|px| px == [0, 0, 0, 255]));
+        let matrix = build_qr_matrix(&payload).unwrap();
+        assert!(matrix.width >= 21);
+        assert_eq!(matrix.modules.len(), matrix.width * matrix.width);
+        // Top-left finder pattern corner is always dark.
+        assert!(matrix.is_dark(0, 0));
+        assert!(matrix.modules.iter().any(|&dark| !dark));
+        assert!(!matrix.is_dark(matrix.width, 0));
     }
 
     #[test]
