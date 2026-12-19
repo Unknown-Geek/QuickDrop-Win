@@ -1,0 +1,52 @@
+; Inno Setup 6 script for QuickDrop for Windows (per-user installer, no admin required).
+; Build locally with:
+;   iscc /DMyAppVersion=0.1.0 installer\quickdrop.iss
+
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+
+[Setup]
+AppId={{8F3B4A7E-6D21-4B59-9B83-2A6C1F5E4D01}
+AppName=QuickDrop for Windows
+AppVersion={#MyAppVersion}
+AppPublisher=QuickDrop-Win Community
+AppPublisherURL=https://github.com/Unknown-Geek/QuickDrop-Win
+AppSupportURL=https://github.com/Unknown-Geek/QuickDrop-Win/issues
+DefaultDirName={autopf}\QuickDrop
+DefaultGroupName=QuickDrop
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+OutputDir=..\dist
+OutputBaseFilename=QuickDrop-Setup
+SetupIconFile=..\assets\quickdrop.ico
+UninstallDisplayIcon={app}\quickdrop-win.exe
+LicenseFile=..\LICENSE
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+CloseApplicationsFilter=quickdrop-win.exe
+RestartApplications=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startupicon"; Description: "Start QuickDrop automatically when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\quickdrop-win.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "QuickDrop for Windows"
+Name: "{autodesktop}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: desktopicon
+Name: "{userstartup}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: startupicon
+
+[Run]
+Filename: "{app}\quickdrop-win.exe"; Description: "{cm:LaunchProgram,QuickDrop}"; Flags: nowait postinstall skipifsilent
