@@ -13,7 +13,8 @@ An unofficial Windows port of [QuickDrop](https://github.com/leonboe1/QuickDrop)
 
 ## Quick Start
 
-1. Install and launch QuickDrop on Windows (if SmartScreen warns on this unsigned binary, click **More info → Run anyway**; allow **`quickdrop-win.exe` on Private networks only** when Firewall prompts).
+1. Install and launch QuickDrop on Windows. Allow **`quickdrop-win.exe` on Private networks only** when Windows Firewall prompts.
+   - *Seeing **"Windows protected your PC"**?* This build is unsigned, so SmartScreen flags it as unrecognized — click **More info**, then **Run anyway** *(you can verify the `.sha256` checksum first; see [TECHNICAL.md](TECHNICAL.md#verify-downloads-sha-256))*.
 2. Keep your phone and PC on the same Wi-Fi network, open **QuickDrop for Android**, tap your PC, and start **Notification Sync** or **Clipboard Sync** pairing.
 3. Scan the QR code that pops up on Windows *(or send a file/text first and click **Accept & Trust** after checking the 4-digit PIN)*.
 
