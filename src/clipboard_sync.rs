@@ -91,10 +91,106 @@ pub fn select_clipboard_targets(
     candidates
 }
 
+/// Selects trusted `DeviceType::Computer` peers eligible to receive relayed
+/// clipboard updates from a phone or tablet (excluding `exclude_fingerprint`).
+pub fn select_computer_clipboard_relay_targets(
+    peers: &PeerRegistry,
+    trust_store: &TrustStore,
+    exclude_fingerprint: Option<&str>,
+) -> Vec<ClipboardSyncTarget> {
+    let mut candidates: Vec<ClipboardSyncTarget> = Vec::new();
+    let excluded = exclude_fingerprint.map(|s| s.trim().to_ascii_lowercase());
+    for peer in peers.values() {
+        if peer.endpoint_id.is_empty() || peer.info.device_type != DeviceType::Computer {
+            continue;
+        }
+        let Some(fingerprint) = peer.info.key_fingerprint.as_deref() else {
+            continue;
+        };
+        if excluded.as_deref() == Some(fingerprint) {
+            continue;
+        }
+        if trust_store.find_trusted_key_hex(fingerprint).is_none()
+            || !trust_store.has_use_case_grant(PairingUseCase::ClipboardSync, Some(fingerprint))
+            || !peer.info.supports_clipboard_receive
+        {
+            continue;
+        }
+        candidates.push(ClipboardSyncTarget {
+            endpoint_id: peer.endpoint_id.clone(),
+            display_name: peer.info.display_name().to_string(),
+            addr: peer.addr,
+            fingerprint: fingerprint.to_string(),
+        });
+    }
+    candidates.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+    });
+    let mut seen = HashSet::new();
+    candidates.retain(|target| seen.insert(target.fingerprint.clone()));
+    candidates
+}
+
+/// Selects trusted `DeviceType::Computer` peers eligible to receive relayed
+/// mirrored notifications from a phone or tablet (excluding `exclude_fingerprint`).
+pub fn select_computer_notification_relay_targets(
+    peers: &PeerRegistry,
+    trust_store: &TrustStore,
+    exclude_fingerprint: Option<&str>,
+) -> Vec<ClipboardSyncTarget> {
+    let mut candidates: Vec<ClipboardSyncTarget> = Vec::new();
+    let excluded = exclude_fingerprint.map(|s| s.trim().to_ascii_lowercase());
+    for peer in peers.values() {
+        if peer.endpoint_id.is_empty() || peer.info.device_type != DeviceType::Computer {
+            continue;
+        }
+        let Some(fingerprint) = peer.info.key_fingerprint.as_deref() else {
+            continue;
+        };
+        if excluded.as_deref() == Some(fingerprint) {
+            continue;
+        }
+        if trust_store.find_trusted_key_hex(fingerprint).is_none()
+            || !peer.info.supports_notification_sync
+        {
+            continue;
+        }
+        candidates.push(ClipboardSyncTarget {
+            endpoint_id: peer.endpoint_id.clone(),
+            display_name: peer.info.display_name().to_string(),
+            addr: peer.addr,
+            fingerprint: fingerprint.to_string(),
+        });
+    }
+    candidates.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+    });
+    let mut seen = HashSet::new();
+    candidates.retain(|target| seen.insert(target.fingerprint.clone()));
+    candidates
+}
+
 #[derive(Default)]
 struct SyncQueueState {
     active: HashSet<String>,
     queued: HashMap<String, String>,
+}
+
+/// Configuration passed to [`ClipboardSyncCoordinator::new`].
+pub struct ClipboardSyncConfig {
+    pub enabled: Arc<AtomicBool>,
+    pub include_computers: Arc<AtomicBool>,
+    pub relay_to_computers: Arc<AtomicBool>,
+    pub peers: Arc<RwLock<PeerRegistry>>,
+    pub trust_store: Arc<TrustStore>,
+    pub identity: Arc<IdentityManager>,
+    pub local_endpoint_id: [u8; 4],
+    pub local_hostname: String,
+    pub local_device_type: DeviceType,
 }
 
 /// Coordinates non-overlapping outbound clipboard transfers per peer
@@ -103,38 +199,134 @@ struct SyncQueueState {
 pub struct ClipboardSyncCoordinator {
     enabled: Arc<AtomicBool>,
     include_computers: Arc<AtomicBool>,
+    relay_to_computers: Arc<AtomicBool>,
     state: Arc<Mutex<SyncQueueState>>,
     peers: Arc<RwLock<PeerRegistry>>,
     trust_store: Arc<TrustStore>,
     identity: Arc<IdentityManager>,
     local_endpoint_id: [u8; 4],
     local_hostname: String,
+    local_device_type: DeviceType,
 }
 
 impl ClipboardSyncCoordinator {
-    pub fn new(
-        enabled: Arc<AtomicBool>,
-        include_computers: Arc<AtomicBool>,
-        peers: Arc<RwLock<PeerRegistry>>,
-        trust_store: Arc<TrustStore>,
-        identity: Arc<IdentityManager>,
-        local_endpoint_id: [u8; 4],
-        local_hostname: String,
-    ) -> Self {
+    pub fn new(config: ClipboardSyncConfig) -> Self {
         Self {
-            enabled,
-            include_computers,
+            enabled: config.enabled,
+            include_computers: config.include_computers,
+            relay_to_computers: config.relay_to_computers,
             state: Arc::new(Mutex::new(SyncQueueState::default())),
-            peers,
-            trust_store,
-            identity,
-            local_endpoint_id,
-            local_hostname,
+            peers: config.peers,
+            trust_store: config.trust_store,
+            identity: config.identity,
+            local_endpoint_id: config.local_endpoint_id,
+            local_hostname: config.local_hostname,
+            local_device_type: config.local_device_type,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Relays an incoming phone/tablet `REMOTE_COPY` clipboard update to
+    /// trusted `DeviceType::Computer` peers when `relay_to_computers` is enabled.
+    pub async fn relay_remote_clipboard_to_computers(
+        &self,
+        text: String,
+        sender_device_type: DeviceType,
+        sender_fingerprint: Option<&str>,
+    ) {
+        if !self.is_enabled()
+            || !self.relay_to_computers.load(Ordering::Relaxed)
+            || sender_device_type == DeviceType::Computer
+            || text.is_empty()
+        {
+            return;
+        }
+        let targets = {
+            let peers = self.peers.read().await;
+            select_computer_clipboard_relay_targets(&peers, &self.trust_store, sender_fingerprint)
+        };
+        if targets.is_empty() {
+            return;
+        }
+        tracing::info!(
+            "relaying clipboard text ({} bytes) to {} trusted computer(s)",
+            text.len(),
+            targets.len()
+        );
+        for target in targets {
+            self.start_or_queue(target, text.clone());
+        }
+    }
+
+    /// Relays an incoming phone/tablet mirrored notification to trusted
+    /// `DeviceType::Computer` peers advertising `nsync1` when `relay_to_computers`
+    /// is enabled.
+    pub async fn relay_remote_notification_to_computers(
+        &self,
+        metadata: crate::proto::nearby_sharing::MirroredNotificationMetadata,
+        sender_device_type: DeviceType,
+        sender_fingerprint: Option<&str>,
+    ) {
+        if !self.relay_to_computers.load(Ordering::Relaxed)
+            || sender_device_type == DeviceType::Computer
+        {
+            return;
+        }
+        let targets = {
+            let peers = self.peers.read().await;
+            select_computer_notification_relay_targets(
+                &peers,
+                &self.trust_store,
+                sender_fingerprint,
+            )
+        };
+        if targets.is_empty() {
+            return;
+        }
+        tracing::info!(
+            "relaying mirrored notification to {} trusted computer(s)",
+            targets.len()
+        );
+        for target in targets {
+            let coordinator = self.clone();
+            let meta = metadata.clone();
+            tokio::spawn(async move {
+                let endpoint_info = crate::endpoint_info::EndpointInfo::new(
+                    &coordinator.local_hostname,
+                    coordinator.local_device_type,
+                );
+                let result = tokio::time::timeout(
+                    CLIPBOARD_TRANSFER_TIMEOUT,
+                    protocol::send_notification_relay(
+                        target.addr,
+                        &coordinator.local_endpoint_id,
+                        &endpoint_info,
+                        &coordinator.identity,
+                        &coordinator.trust_store,
+                        &target.fingerprint,
+                        &meta,
+                    ),
+                )
+                .await;
+                match result {
+                    Ok(Ok(())) => {
+                        tracing::info!("relayed notification to {}", target.display_name);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "notification relay to {} failed: {e:#}",
+                            target.display_name
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!("notification relay to {} timed out", target.display_name);
+                    }
+                }
+            });
+        }
     }
 
     /// Dispatches a local clipboard change to all currently eligible trusted
@@ -187,7 +379,7 @@ impl ClipboardSyncCoordinator {
         tokio::spawn(async move {
             let endpoint_info = crate::endpoint_info::EndpointInfo::new(
                 &coordinator.local_hostname,
-                DeviceType::Computer,
+                coordinator.local_device_type,
             );
             let result = tokio::time::timeout(
                 CLIPBOARD_TRANSFER_TIMEOUT,
@@ -339,14 +531,16 @@ mod tests {
             4,
         ));
         // Desktop computer -> controlled by `include_computers` (macOS QuickDrop skips computers).
-        peers.upsert(peer_with(
+        let mut mac_peer = peer_with(
             "MC01",
             "MacBook",
             DeviceType::Computer,
             Some(&mac_fp),
             true,
             5,
-        ));
+        );
+        mac_peer.info.supports_notification_sync = true;
+        peers.upsert(mac_peer);
         // Untrusted peer -> excluded.
         peers.upsert(peer_with(
             "UN01",
@@ -387,6 +581,32 @@ mod tests {
         let without_computers = select_clipboard_targets(&peers, &trust, false);
         assert_eq!(without_computers.len(), 1);
         assert_eq!(without_computers[0].fingerprint, phone_fp);
+
+        // Relay target helpers select only trusted computers (excluding sender).
+        let clip_relay = select_computer_clipboard_relay_targets(&peers, &trust, Some(&phone_fp));
+        assert_eq!(clip_relay.len(), 1);
+        assert_eq!(clip_relay[0].fingerprint, mac_fp);
+        assert!(select_computer_clipboard_relay_targets(&peers, &trust, Some(&mac_fp)).is_empty());
+
+        let notif_relay =
+            select_computer_notification_relay_targets(&peers, &trust, Some(&phone_fp));
+        assert_eq!(notif_relay.len(), 1);
+        assert_eq!(notif_relay[0].fingerprint, mac_fp);
+        assert!(
+            select_computer_notification_relay_targets(&peers, &trust, Some(&mac_fp)).is_empty()
+        );
+        // Computer without nsync1 is excluded from notification relay.
+        peers.upsert(peer_with(
+            "MC01",
+            "MacBook",
+            DeviceType::Computer,
+            Some(&mac_fp),
+            true,
+            5,
+        ));
+        assert!(
+            select_computer_notification_relay_targets(&peers, &trust, Some(&phone_fp)).is_empty()
+        );
     }
 
     #[test]

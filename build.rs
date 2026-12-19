@@ -22,4 +22,18 @@ fn main() {
         .out_dir(out_dir)
         .compile_protos(&protos, &["proto"])
         .expect("failed to compile QuickDrop protobuf definitions");
+
+    println!("cargo:rerun-if-changed=assets/quickdrop.ico");
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/quickdrop.ico");
+        res.set("ProductName", "QuickDrop for Windows");
+        res.set(
+            "FileDescription",
+            "QuickDrop for Windows — Quick Share, Clipboard & Notification Sync",
+        );
+        res.compile()
+            .expect("failed to embed Windows icon and version metadata");
+    }
 }

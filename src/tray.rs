@@ -15,6 +15,8 @@ pub struct TrayState {
     pub port: u16,
     pub peers: Vec<(String, String)>,
     pub clipboard_sync_enabled: bool,
+    pub relay_to_computers: bool,
+    pub advertise_as_tablet: bool,
     pub pending_consent: Option<TrayConsentInfo>,
 }
 
@@ -33,6 +35,8 @@ pub struct TrayConsentInfo {
 #[derive(Debug)]
 pub enum TrayCommand {
     ToggleClipboardSync,
+    ToggleRelayToComputers,
+    ToggleAdvertiseAsTablet,
     ConsentDecision {
         id: u64,
         accept: bool,
@@ -142,6 +146,8 @@ pub fn run_tray_loop(
     const WM_TRAY_REFRESH: u32 = WM_APP + 1;
 
     const ID_CLIPBOARD_TOGGLE: &str = "clipboard_toggle";
+    const ID_RELAY_TOGGLE: &str = "relay_toggle";
+    const ID_TABLET_MODE_TOGGLE: &str = "tablet_mode_toggle";
     const ID_ACCEPT_ONCE: &str = "consent_accept_once";
     const ID_ACCEPT_TRUST: &str = "consent_accept_trust";
     const ID_DECLINE: &str = "consent_decline";
@@ -202,12 +208,31 @@ pub fn run_tray_loop(
 
         let clipboard_item = CheckMenuItem::with_id(
             ID_CLIPBOARD_TOGGLE,
-            "Clipboard Sync (Win / Mac / Android)",
+            "Clipboard Sync",
             true,
             snapshot.clipboard_sync_enabled,
             None,
         );
         let _ = menu.append(&clipboard_item);
+
+        let advanced_menu = Submenu::new("Advanced (Mac)", true);
+        let relay_item = CheckMenuItem::with_id(
+            ID_RELAY_TOGGLE,
+            "Relay Phone Sync to Mac",
+            true,
+            snapshot.relay_to_computers,
+            None,
+        );
+        let tablet_item = CheckMenuItem::with_id(
+            ID_TABLET_MODE_TOGGLE,
+            "Advertise as Tablet (restart required)",
+            true,
+            snapshot.advertise_as_tablet,
+            None,
+        );
+        let _ = advanced_menu.append(&relay_item);
+        let _ = advanced_menu.append(&tablet_item);
+        let _ = menu.append(&advanced_menu);
 
         let send_submenu = Submenu::new("Send File...", !snapshot.peers.is_empty());
         if snapshot.peers.is_empty() {
@@ -256,6 +281,10 @@ pub fn run_tray_loop(
             let id = event.id.as_ref();
             if id == ID_CLIPBOARD_TOGGLE {
                 let _ = cmd_tx.send(TrayCommand::ToggleClipboardSync);
+            } else if id == ID_RELAY_TOGGLE {
+                let _ = cmd_tx.send(TrayCommand::ToggleRelayToComputers);
+            } else if id == ID_TABLET_MODE_TOGGLE {
+                let _ = cmd_tx.send(TrayCommand::ToggleAdvertiseAsTablet);
             } else if id == ID_OPEN_DOWNLOADS {
                 let _ = cmd_tx.send(TrayCommand::OpenDownloads);
             } else if id == ID_QUIT {

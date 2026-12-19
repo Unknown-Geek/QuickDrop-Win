@@ -201,6 +201,24 @@ pub fn load_or_create_endpoint_id(path: &Path) -> Result<[u8; 4]> {
     Ok(id)
 }
 
+/// Loads the last bound TCP port from `path`, ignoring missing or invalid files.
+pub fn load_preferred_port(path: &Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let port: u16 = raw.trim().parse().ok()?;
+    (port != 0).then_some(port)
+}
+
+/// Saves the bound TCP port to `path` so restarts reuse the same port when
+/// available and avoid stale peer mDNS caches.
+pub fn save_preferred_port(path: &Path, port: u16) {
+    if port == 0 {
+        return;
+    }
+    if let Err(e) = storage::write_atomic(path, port.to_string().as_bytes()) {
+        tracing::debug!("failed to persist listen port {}: {e}", path.display());
+    }
+}
+
 /// Encodes the 10-byte Quick Share mDNS instance name:
 /// `[0x23, endpoint_id[0..4], 0xFC, 0x9F, 0x5E, 0x00, 0x00]` in URL-safe
 /// base64 without padding.
@@ -343,14 +361,14 @@ pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
     candidates.into_iter().next()
 }
 
-/// Active mDNS advertisement and browse session.
+/// Active mDNS advertisement and/or browse session.
 ///
-/// Explicitly unregisters the advertised service and shuts down the daemon on
-/// [`MdnsHandle::shutdown`] or drop so peers drop stale ephemeral TCP ports
-/// promptly when the app exits or restarts.
+/// Explicitly unregisters any advertised service and waits briefly for the
+/// daemon shutdown acknowledgement so peers drop stale ephemeral TCP ports
+/// promptly and `mdns-sd` does not log closed-channel shutdown errors.
 pub struct MdnsHandle {
     daemon: ServiceDaemon,
-    own_fullname: String,
+    own_fullname: Option<String>,
     stopped: bool,
 }
 
@@ -364,19 +382,23 @@ impl MdnsHandle {
             return;
         }
         self.stopped = true;
-        match self.daemon.unregister(&self.own_fullname) {
+        if let Some(own_fullname) = self.own_fullname.as_deref() {
+            match self.daemon.unregister(own_fullname) {
+                Ok(receiver) => {
+                    let _ = receiver.recv_timeout(Duration::from_millis(500));
+                }
+                Err(e) => {
+                    tracing::debug!("failed to unregister mDNS service {own_fullname}: {e}");
+                }
+            }
+        }
+        match self.daemon.shutdown() {
             Ok(receiver) => {
                 let _ = receiver.recv_timeout(Duration::from_millis(500));
             }
             Err(e) => {
-                tracing::debug!(
-                    "failed to unregister mDNS service {}: {e}",
-                    self.own_fullname
-                );
+                tracing::debug!("failed to shut down mDNS daemon cleanly: {e}");
             }
-        }
-        if let Err(e) = self.daemon.shutdown() {
-            tracing::debug!("failed to shut down mDNS daemon cleanly: {e}");
         }
     }
 }
@@ -387,47 +409,19 @@ impl Drop for MdnsHandle {
     }
 }
 
-/// Starts advertising and browsing for Quick Share peers.
-///
-/// The returned [`MdnsHandle`] must be kept alive for as long as discovery
-/// should run.
-pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
-    let mdns = ServiceDaemon::new()?;
-
-    let instance_name = encode_instance_name(&config.endpoint_id);
-    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
-        .unwrap_or_default()
-        .to_string();
-    let properties = build_txt_properties(config);
-    let host_name = format!("{}.local.", sanitize_dns_label(&config.hostname));
-
-    let service_info = ServiceInfo::new(
-        SERVICE_TYPE,
-        &instance_name,
-        &host_name,
-        "",
-        config.port,
-        Some(properties),
-    )?
-    .enable_addr_auto();
-
-    let own_fullname = service_info.get_fullname().to_string();
-    let own_fullname_for_thread = own_fullname.clone();
-    mdns.register(service_info)?;
-
-    tracing::info!(
-        "mDNS advertising instance={} (id={own_endpoint_id}, host={host_name}, name={:?}) on {SERVICE_TYPE}",
-        instance_name,
-        config.endpoint_info.name.as_deref().unwrap_or("")
-    );
-
+fn spawn_browser_thread(
+    mdns: &ServiceDaemon,
+    own_endpoint_id: String,
+    own_fullname: Option<String>,
+    peer_tx: Sender<PeerEvent>,
+) -> Result<()> {
     let receiver = mdns.browse(SERVICE_TYPE)?;
     std::thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
             match event {
                 ServiceEvent::ServiceResolved(info) => {
                     let fullname = info.get_fullname().to_string();
-                    if fullname == own_fullname_for_thread {
+                    if own_fullname.as_deref() == Some(fullname.as_str()) {
                         continue;
                     }
                     let label = service_instance_label(&fullname);
@@ -466,7 +460,7 @@ pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<Mdn
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    if fullname == own_fullname_for_thread {
+                    if own_fullname.as_deref() == Some(fullname.as_str()) {
                         tracing::warn!("mDNS reported removal of our own service {fullname}");
                         continue;
                     }
@@ -482,10 +476,62 @@ pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<Mdn
             }
         }
     });
+    Ok(())
+}
+
+/// Starts browse-only Quick Share discovery without advertising a local service.
+/// Used by short-lived CLI commands (`--send`, `--send-text`, `--pair-with`).
+pub fn browse_peers(own_endpoint_id: [u8; 4], peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
+    let mdns = ServiceDaemon::new()?;
+    let own_id = std::str::from_utf8(&own_endpoint_id)
+        .unwrap_or_default()
+        .to_string();
+    spawn_browser_thread(&mdns, own_id, None, peer_tx)?;
+    Ok(MdnsHandle {
+        daemon: mdns,
+        own_fullname: None,
+        stopped: false,
+    })
+}
+
+/// Starts advertising and browsing for Quick Share peers.
+///
+/// The returned [`MdnsHandle`] must be kept alive for as long as discovery
+/// should run.
+pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
+    let mdns = ServiceDaemon::new()?;
+
+    let instance_name = encode_instance_name(&config.endpoint_id);
+    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
+        .unwrap_or_default()
+        .to_string();
+    let properties = build_txt_properties(config);
+    let host_name = format!("{}.local.", sanitize_dns_label(&config.hostname));
+
+    let service_info = ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance_name,
+        &host_name,
+        "",
+        config.port,
+        Some(properties),
+    )?
+    .enable_addr_auto();
+
+    let own_fullname = service_info.get_fullname().to_string();
+    mdns.register(service_info)?;
+
+    tracing::info!(
+        "mDNS advertising instance={} (id={own_endpoint_id}, host={host_name}, name={:?}) on {SERVICE_TYPE}",
+        instance_name,
+        config.endpoint_info.name.as_deref().unwrap_or("")
+    );
+
+    spawn_browser_thread(&mdns, own_endpoint_id, Some(own_fullname.clone()), peer_tx)?;
 
     Ok(MdnsHandle {
         daemon: mdns,
-        own_fullname,
+        own_fullname: Some(own_fullname),
         stopped: false,
     })
 }

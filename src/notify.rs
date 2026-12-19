@@ -12,6 +12,7 @@ use tauri_winrt_notification::{Duration, Toast};
 
 use crate::crypto::{hex_encode, sha256};
 use crate::proto::nearby_sharing::MirroredNotificationMetadata;
+use crate::shortcut::APP_USER_MODEL_ID;
 
 const FALLBACK_SENDER_DISPLAY: &str = "Android";
 const FALLBACK_SENDER_ID: &str = "android";
@@ -128,7 +129,7 @@ impl NotificationDeduplicator {
 
 /// Shows an incoming phone notification as a native Windows toast.
 pub fn show_phone_notification(formatted: &FormattedNotification) -> Result<()> {
-    Toast::new(Toast::POWERSHELL_APP_ID)
+    Toast::new(APP_USER_MODEL_ID)
         .title(&formatted.title)
         .text1(&formatted.subtitle)
         .text2(&formatted.body)
@@ -155,7 +156,7 @@ pub fn try_show_clipboard_notification(clipboard_text: &str, sender_device_name:
         .filter(|s| !s.is_empty())
         .unwrap_or("QuickDrop");
     let preview = format_clipboard_preview(clipboard_text);
-    if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID)
+    if let Err(e) = Toast::new(APP_USER_MODEL_ID)
         .title("Copied to clipboard")
         .text1(sender)
         .text2(&preview)
@@ -169,7 +170,7 @@ pub fn try_show_clipboard_notification(clipboard_text: &str, sender_device_name:
 /// Shows a toast alerting the user that an incoming transfer needs approval in
 /// the QuickDrop system tray menu.
 pub fn try_show_incoming_transfer_prompt(device_name: &str, pin_code: &str, description: &str) {
-    if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID)
+    if let Err(e) = Toast::new(APP_USER_MODEL_ID)
         .title(&format!("QuickDrop | PIN: {pin_code}"))
         .text1(description)
         .text2(&format!(
@@ -184,7 +185,7 @@ pub fn try_show_incoming_transfer_prompt(device_name: &str, pin_code: &str, desc
 
 /// Shows a completion toast for received files, URLs, or Wi-Fi credentials.
 pub fn try_show_status_notification(title: &str, line1: &str, line2: &str) {
-    if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID)
+    if let Err(e) = Toast::new(APP_USER_MODEL_ID)
         .title(title)
         .text1(line1)
         .text2(line2)

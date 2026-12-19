@@ -1,92 +1,139 @@
 # QuickDrop for Windows
 
-A Windows daemon that speaks Google's Quick Share protocol on the LAN, mirrors
-phone notifications as native Windows toasts, and keeps the clipboard in sync
-with macOS and Android devices running [QuickDrop](https://github.com/leonboe1/QuickDrop).
+<p align="center">
+  <img src="assets/quickdrop.png" width="96" height="96" alt="QuickDrop for Windows icon" />
+</p>
 
-This repository is the **OS-layer scaffold**: mDNS discovery, TCP framing,
-clipboard watching with echo prevention, and toast notifications all work. The
-UKEY2 handshake and QuickDrop's custom packet types (notification sync from
-v3.0, automatic clipboard sync from v4.0) are stubbed in `src/protocol.rs` and
-are meant to be ported from a local clone of `leonboe1/QuickDrop`.
+> **Unofficial Community Port:** QuickDrop for Windows is an unofficial community Windows port of [Leon Böttger's QuickDrop](https://github.com/leonboe1/QuickDrop) and [Grishka's NearDrop](https://github.com/grishka/NearDrop), licensed under **GPL-3.0-only**. It is **not affiliated with, endorsed by, or sponsored by** Leon Böttger, Grishka, or Google.
 
-## Status
+A lightweight, native Rust Windows daemon and system tray app that speaks Google's Quick Share protocol on the LAN — bringing **file/text/URL/Wi-Fi transfers, mirrored Android notifications, and two-way clipboard sync** to Windows.
 
-| Piece | State |
+---
+
+## Status (`v0.1.0` pre-release)
+
+| Feature | State | Notes |
+| --- | --- | --- |
+| mDNS discovery (`_FC9F5ED42C8A._tcp.local.`) | Working | Dual-stack IPv4/IPv6 listener, persistent `endpoint_id` & preferred port, graceful unregister |
+| UKEY2 + `SecureMessage` encryption | Working | Verified live against Android QuickDrop & macOS QuickDrop |
+| PIN-verified trust & auto-accept | Working | Persisted with DPAPI protection in `%APPDATA%\QuickDrop\trusted_devices.bin` |
+| File transfers (inbound & outbound) | Working | Streams to `.part` temp files with filename sanitization, collision numbering, and atomic rename |
+| Text, URL & Wi-Fi credential transfers | Working | Safe `http`/`https` check before opening URLs; Wi-Fi passwords copied without logging plaintext |
+| QR pairing (`clipboard_sync` / `notification_sync`) | Working | Verified live on Android (`--pair`); outbound `--pair-with` added for Mac |
+| Notification mirroring (Android → Windows) | Working | Native Windows toast via `QuickDrop.Windows` AppUserModelID + deduplication |
+| Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + latest-value coalescing |
+| Optional Mac relay (`relay_to_computers`) | Opt-in / Off by default | Experimental: forwards phone notifications & `REMOTE_COPY` clipboard to trusted `Computer` peers |
+| Optional tablet mode (`advertise_as_tablet`) | Opt-in / Off by default | Experimental: lets unmodified macOS QuickDrop push clipboard updates to Windows |
+| Windows system tray UI | Working | Background menu with dynamic consent prompts, peer send submenu, and settings toggles |
+
+---
+
+## Install (`v0.1.0` pre-release)
+
+1. Download **`quickdrop-win.exe`** and **`quickdrop-win.exe.sha256`** from the [Releases](https://github.com/Unknown-Geek/QuickDrop-Win/releases) page.
+2. *(Recommended)* Verify the SHA-256 checksum in PowerShell:
+   ```powershell
+   Get-FileHash .\quickdrop-win.exe -Algorithm SHA256
+   Get-Content .\quickdrop-win.exe.sha256
+   ```
+3. Move `quickdrop-win.exe` to a permanent folder (for example, `C:\Users\<You>\Apps\QuickDrop\`) before running it so the per-user Start Menu shortcut points to the final location.
+4. Double-click **`quickdrop-win.exe`**. It runs quietly in the Windows system tray with no console window and registers a per-user Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\QuickDrop.lnk`) so toast notifications display as **QuickDrop**.
+
+### Windows Defender SmartScreen warning
+
+Because `quickdrop-win.exe` is an **unsigned indie binary** (no paid code-signing certificate yet), Windows Defender SmartScreen will likely show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** after verifying the SHA-256 checksum (or build it yourself from source).
+
+### Windows Firewall prompt
+
+On first run, Windows Defender Firewall will prompt for network access. Allow **`quickdrop-win.exe` on Private networks only** (do **not** enable Public networks). Quick Share uses UDP 5353 for mDNS discovery and a local TCP port (reused across restarts when available) for encrypted transfers.
+
+---
+
+## Tray menu overview
+
+*(Live Windows taskbar capture will be added here in an upcoming update; right-clicking the QuickDrop droplet icon opens the menu below.)*
+
+- **Status** — listening port & discovered peer count
+- **Incoming transfer controls** *(shown while waiting for approval)* — sender name, 4-digit PIN, `Accept Once`, `Accept & Trust Device`, `Decline`
+- **Clipboard Sync** — pauses/resumes clipboard sync and persists to `settings.json`
+- **Advanced (Mac)**
+  - **Relay Phone Sync to Mac** (`relay_to_computers`, **off by default**)
+  - **Advertise as Tablet (restart required)** (`advertise_as_tablet`, **off by default**)
+- **Send File...** — native Windows file picker for any discovered peer
+- **Open Downloads Folder** — opens `%USERPROFILE%\Downloads\QuickDrop`
+- **Quit**
+
+> **Note for Mac users:** Android's QuickDrop app pairs with one computer at a time for notification and clipboard sync, and the official macOS QuickDrop app skips `DeviceType::Computer` targets when pushing clipboard updates. Both `relay_to_computers` and `advertise_as_tablet` stay **off by default** so shared Wi-Fi setups remain predictable; enable them only if you want Windows to bridge between your phone and Mac.
+
+---
+
+## CLI options (developer / headless use)
+
+Release builds hide the console window, so run from a debug build (`cargo run -- ...`) or redirect output when using interactive terminal flows:
+
+```powershell
+# Headless terminal daemon with stdin [a]/[t]/[d] consent prompts and QR codes
+cargo run -- --no-tray --pair
+
+# Pair outbound with a peer that displays a QR code (e.g. macOS QuickDrop)
+cargo run -- --pair-with "MACBOOK" --use-case clipboard_sync
+
+# Send a file or plain text directly and exit
+cargo run -- --send "C:\path\to\file.jpg" --to "Pixel"
+cargo run -- --send-text "hello from windows" --to "Pixel"
+```
+
+---
+
+## Data, settings, and logs
+
+All user state lives under `%APPDATA%\QuickDrop\`:
+
+| File | Purpose |
 | --- | --- |
-| mDNS advertise + browse (`_FC9F5ED42C8A._tcp.local.`) | working, placeholder `EndpointInfo` |
-| TCP listener with length-prefixed frames | working, capped at 16 MiB per frame |
-| Clipboard watcher + echo prevention | working |
-| Windows toast notifications | working |
-| UKEY2 handshake / `OfflineFrame` protobufs | TODO |
-| QuickDrop notification sync (v3.0) | TODO |
-| QuickDrop clipboard sync (v4.0) | TODO |
-| File transfer | TODO |
+| `identity.bin` | DPAPI-protected P-256 device identity key |
+| `trusted_devices.bin` | DPAPI-protected trusted peer certificates & grants |
+| `endpoint_id.txt` | Persistent 4-character Quick Share endpoint ID |
+| `listen_port.txt` | Last bound TCP port (reused on restart to avoid stale mDNS caches) |
+| `settings.json` | Persistent toggles & download folder |
+| `quickdrop-win.log` | Runtime log (rotated to `.prev` past 2 MiB; set `RUST_LOG=quickdrop_win=trace,info` for verbose output) |
 
-## Build and run
+Default `settings.json`:
 
-Requires a recent stable Rust toolchain (MSVC target) on Windows. Tested with
-Rust 1.94.1 and 1.100.1.
-
-```powershell
-cargo run
+```json
+{
+  "clipboard_sync_enabled": true,
+  "clipboard_sync_computers": true,
+  "notification_sync_enabled": true,
+  "auto_accept_trusted": true,
+  "relay_to_computers": false,
+  "advertise_as_tablet": false,
+  "download_dir": "C:\\Users\\<You>\\Downloads\\QuickDrop"
+}
 ```
 
-Verbose protocol logging:
+---
+
+## Build from source
+
+Requires stable Rust (MSVC toolchain) on Windows (MSRV `1.94`). `protoc` is vendored via `protoc-bin-vendored`.
 
 ```powershell
-$env:RUST_LOG = "quickdrop_win=trace,info"
-cargo run
-```
-
-Run the tests:
-
-```powershell
+git clone https://github.com/Unknown-Geek/QuickDrop-Win.git
+cd QuickDrop-Win
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
+cargo build --release
 ```
 
-## Wiring up the real protocol
+The optimized binary (`lto = true`, `strip = true`) is written to `target\release\quickdrop-win.exe`.
 
-Clone the macOS implementation next to this repository so an AI coding agent
-(OpenCode, Antigravity, etc.) can read both codebases at once:
+---
 
-```powershell
-git clone https://github.com/leonboe1/QuickDrop.git ..\QuickDrop
-```
+## License and credits
 
-Then work through the TODOs in `src/protocol.rs`:
-
-1. **Discovery** — implement the exact base64 `EndpointInfo` encoding for the
-   mDNS `n` TXT record (`src/mdns.rs`, `ENDPOINT_INFO_B64` in `src/main.rs`).
-2. **Handshake** — port the UKEY2 handshake, `OfflineFrame` protobufs, and
-   trusted-device auto-accept logic using `prost`.
-3. **Payloads** — map QuickDrop v3.0 notification and v4.0 clipboard packets to
-   `IncomingEvent::Notification` and `IncomingEvent::ClipboardText`.
-
-## Firewall
-
-Allow `quickdrop-win.exe` through Windows Defender Firewall on **Private
-networks only**. mDNS uses UDP 5353; the daemon binds an ephemeral TCP port and
-advertises it over mDNS, so the whole executable needs the exception rather than
-a fixed port.
-
-## Safety precautions while porting
-
-- **Log first, act later.** The daemon already logs decoded clipboard text and
-  notifications before acting. Keep it that way until packets are verified.
-- **No auto-start yet.** Run from a terminal until the protocol work is stable;
-  a tray icon and startup task can come later.
-- **Private networks only.** Never expose the firewall rule to public networks.
-
-## Alternative approach
-
-If porting UKEY2 and file transfer from scratch is not desirable, consider
-forking [`DRlFTER/tidedrop`](https://github.com/DRlFTER/tidedrop) (GPL-3.0,
-Rust, Windows 11 Quick Share client) and adding QuickDrop's clipboard and
-notification handlers on top of it.
-
-## License
-
-GPL-3.0-only. QuickDrop and Quick Share protocol implementations are GPL-3.0;
-this scaffold is released under the same terms to keep the combined work
-compatible.
+- **License:** [GPL-3.0-only](LICENSE)
+- **Credits:**
+  - [QuickDrop](https://github.com/leonboe1/QuickDrop) by Leon Böttger (protocol, pairing, notification mirroring, clipboard sync)
+  - [NearDrop](https://github.com/grishka/NearDrop) by Grishka (original Nearby Share / Quick Share protocol work)

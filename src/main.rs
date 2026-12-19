@@ -1,9 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! QuickDrop for Windows — async daemon and native system tray UI.
 //!
 //! Ties together mDNS discovery, the TCP listener, encrypted Quick Share
 //! session handshakes, PIN-verified transfer consent, file/text/URL/Wi-Fi
 //! transfers, QR pairing, notification mirroring, two-way clipboard sync
-//! (Windows / macOS / Android), and the Windows system tray icon.
+//! (Windows / Android, plus optional Mac relay), and the Windows system tray icon.
 
 mod clipboard;
 mod clipboard_sync;
@@ -21,6 +23,7 @@ mod proto;
 mod protocol;
 mod secure_message;
 mod settings;
+mod shortcut;
 mod storage;
 mod transfer;
 mod tray;
@@ -28,8 +31,9 @@ mod trust;
 mod ukey2;
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,9 +49,93 @@ use crate::pairing::PairingMode;
 use crate::protocol::{ConsentDecision, ConsentPromptRequest, IncomingEvent, SessionConfig};
 use crate::tray::{TrayCommand, TrayConsentInfo, TrayController, TrayState};
 
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+struct LogMakeWriter {
+    file: Option<Arc<Mutex<File>>>,
+}
+
+struct LogWriter {
+    file: Option<Arc<Mutex<File>>>,
+}
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(debug_assertions)]
+        {
+            let _ = io::stdout().write_all(buf);
+        }
+        if let Some(file) = self.file.as_ref() {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        {
+            let _ = io::stdout().flush();
+        }
+        if let Some(file) = self.file.as_ref() {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogMakeWriter {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter {
+            file: self.file.clone(),
+        }
+    }
+}
+
+fn open_log_file() -> Option<Arc<Mutex<File>>> {
+    let data_dir = storage::app_data_dir();
+    if storage::ensure_dir(&data_dir).is_err() {
+        return None;
+    }
+    let log_path = data_dir.join("quickdrop-win.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let prev = data_dir.join("quickdrop-win.log.prev");
+            let _ = std::fs::rename(&log_path, &prev);
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .ok()
+        .map(|file| Arc::new(Mutex::new(file)))
+}
+
+fn init_tracing() {
+    let file = open_log_file();
+    let writer = LogMakeWriter { file };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("quickdrop_win=debug,info")),
+        )
+        .with_ansi(cfg!(debug_assertions))
+        .with_writer(writer)
+        .init();
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
     pairing_mode: PairingMode,
+    pair_with: Option<String>,
+    pair_use_case: PairingUseCase,
     send_file: Option<PathBuf>,
     send_text: Option<String>,
     target: Option<String>,
@@ -58,6 +146,8 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
     let mut iter = args.into_iter().peekable();
     let mut opts = CliOptions {
         pairing_mode: PairingMode::Disabled,
+        pair_with: None,
+        pair_use_case: PairingUseCase::ClipboardSync,
         send_file: None,
         send_text: None,
         target: None,
@@ -70,12 +160,14 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                 println!(
                     "Usage: quickdrop-win [OPTIONS]\n\n\
                      Options:\n\
-                       --pair [notification_sync|clipboard_sync]  Approve incoming QR pairing setup requests\n\
-                       --send <path>                              Send a file to a discovered peer and exit\n\
-                       --send-text <text>                         Send plain text to a discovered peer and exit\n\
-                       --to <name_or_id>                          Target peer name or endpoint ID for --send/--send-text\n\
-                       --no-tray                                  Run headless in terminal (stdin consent prompts)\n\
-                       -h, --help                                 Show this help text."
+                       --pair [notification_sync|clipboard_sync]    Approve incoming QR pairing setup requests\n\
+                       --pair-with <name_or_id>                     Initiate QR pairing with a peer (e.g. Mac)\n\
+                       --use-case <clipboard_sync|notification_sync> Use case for --pair-with (default: clipboard_sync)\n\
+                       --send <path>                                Send a file to a discovered peer and exit\n\
+                       --send-text <text>                           Send plain text to a discovered peer and exit\n\
+                       --to <name_or_id>                            Target peer name or endpoint ID for --send/--send-text\n\
+                       --no-tray                                    Run headless in terminal (stdin consent prompts)\n\
+                       -h, --help                                   Show this help text."
                 );
                 return Ok(None);
             }
@@ -96,6 +188,23 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                     );
                 };
                 opts.pairing_mode = PairingMode::Only(use_case);
+            }
+            "--pair-with" => {
+                let Some(target) = iter.next() else {
+                    bail!("--pair-with requires a peer name or endpoint ID");
+                };
+                opts.pair_with = Some(target);
+            }
+            "--use-case" => {
+                let Some(raw) = iter.next() else {
+                    bail!("--use-case requires `clipboard_sync` or `notification_sync`");
+                };
+                let Some(use_case) = PairingUseCase::from_raw(&raw) else {
+                    bail!(
+                        "invalid --use-case value {raw:?} (expected `notification_sync` or `clipboard_sync`)"
+                    );
+                };
+                opts.pair_use_case = use_case;
             }
             "--send" => {
                 let Some(path) = iter.next() else {
@@ -122,8 +231,11 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
         }
     }
 
-    if opts.send_file.is_some() && opts.send_text.is_some() {
-        bail!("--send and --send-text cannot be used together");
+    let one_shot_count = usize::from(opts.send_file.is_some())
+        + usize::from(opts.send_text.is_some())
+        + usize::from(opts.pair_with.is_some());
+    if one_shot_count > 1 {
+        bail!("--send, --send-text, and --pair-with cannot be used together");
     }
 
     Ok(Some(opts))
@@ -197,46 +309,21 @@ enum SendRequest {
     Text(String),
 }
 
-async fn run_send_cli(
-    request: SendRequest,
-    target_filter: Option<String>,
+async fn discover_and_select_peer(
+    target_filter: Option<&str>,
+    action_label: &str,
     endpoint_id: [u8; 4],
-    hostname: String,
-    identity: Arc<identity::IdentityManager>,
-    trust_store: Arc<trust::TrustStore>,
-) -> Result<()> {
-    let summary = match &request {
-        SendRequest::File(file_path) => {
-            if !file_path.is_file() {
-                bail!("file does not exist: {}", file_path.display());
-            }
-            file_path.display().to_string()
-        }
-        SendRequest::Text(text) => format!("text ({} bytes)", text.len()),
-    };
-
-    let listener = TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let local_endpoint_info =
-        endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
+) -> Result<mdns::PeerDevice> {
     let (peer_tx, mut peer_rx) = mpsc::channel(32);
-    let mdns_config = mdns::MdnsConfig {
-        endpoint_id,
-        hostname,
-        endpoint_info: local_endpoint_info.clone(),
-        key_fingerprint: identity.key_id_hex(),
-        capabilities: mdns::default_capabilities(),
-        port,
-    };
-    let mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
+    let mdns = mdns::browse_peers(endpoint_id, peer_tx)?;
 
-    println!("Scanning for Quick Share peers to send {summary}...");
+    println!("Scanning for Quick Share peers to {action_label}...");
     let mut registry = mdns::PeerRegistry::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(500), peer_rx.recv()).await {
             Ok(Some(mdns::PeerEvent::Discovered(peer))) => {
-                let matches = target_filter.as_deref().is_some_and(|filter| {
+                let matches = target_filter.is_some_and(|filter| {
                     peer.endpoint_id.eq_ignore_ascii_case(filter)
                         || peer.info.display_name().eq_ignore_ascii_case(filter)
                         || peer
@@ -261,6 +348,7 @@ async fn run_send_cli(
             }
         }
     }
+    mdns.shutdown();
 
     let mut peers: Vec<mdns::PeerDevice> = registry.values().cloned().collect();
     peers.sort_by(|a, b| a.info.display_name().cmp(b.info.display_name()));
@@ -268,7 +356,7 @@ async fn run_send_cli(
         bail!("no Quick Share peers discovered on the LAN");
     }
 
-    let selected = if let Some(filter) = target_filter.as_deref() {
+    if let Some(filter) = target_filter {
         peers
             .into_iter()
             .find(|p| {
@@ -279,9 +367,9 @@ async fn run_send_cli(
                         .to_ascii_lowercase()
                         .contains(&filter.to_ascii_lowercase())
             })
-            .ok_or_else(|| anyhow::anyhow!("no discovered peer matched {filter:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("no discovered peer matched {filter:?}"))
     } else if peers.len() == 1 {
-        peers.remove(0)
+        Ok(peers.remove(0))
     } else {
         println!("Discovered peers:");
         for (idx, peer) in peers.iter().enumerate() {
@@ -301,8 +389,96 @@ async fn run_send_cli(
         if choice == 0 || choice > peers.len() {
             bail!("invalid peer selection");
         }
-        peers.remove(choice - 1)
+        Ok(peers.remove(choice - 1))
+    }
+}
+
+async fn run_pair_with_cli(
+    target_filter: String,
+    use_case: PairingUseCase,
+    endpoint_id: [u8; 4],
+    hostname: String,
+    local_device_type: model::DeviceType,
+    identity: Arc<identity::IdentityManager>,
+    trust_store: Arc<trust::TrustStore>,
+) -> Result<()> {
+    let selected = discover_and_select_peer(
+        Some(&target_filter),
+        &format!("pair ({})", use_case.raw_value()),
+        endpoint_id,
+    )
+    .await?;
+    let local_endpoint_info = endpoint_info::EndpointInfo::new(&hostname, local_device_type);
+
+    println!(
+        "Requesting {} QR pairing from {} ({})...",
+        use_case.raw_value(),
+        selected.info.display_name(),
+        selected.addr
+    );
+    protocol::send_pairing_setup(
+        selected.addr,
+        &endpoint_id,
+        &local_endpoint_info,
+        &identity,
+        &trust_store,
+        use_case,
+    )
+    .await?;
+
+    print!("Paste the quickdrop://pair?... URI from the peer's QR code: ");
+    let _ = io::stdout().flush();
+    let mut uri = String::new();
+    io::stdin().lock().read_line(&mut uri)?;
+    let uri = uri.trim();
+    if uri.is_empty() {
+        bail!("pairing canceled (empty URI)");
+    }
+
+    protocol::send_pairing_confirmation(
+        selected.addr,
+        &endpoint_id,
+        &local_endpoint_info,
+        &identity,
+        &trust_store,
+        selected.info.clone(),
+        uri,
+    )
+    .await?;
+    println!(
+        "Paired with {} for {}!",
+        selected.info.display_name(),
+        use_case.raw_value()
+    );
+    Ok(())
+}
+
+async fn run_send_cli(
+    request: SendRequest,
+    target_filter: Option<String>,
+    endpoint_id: [u8; 4],
+    hostname: String,
+    local_device_type: model::DeviceType,
+    identity: Arc<identity::IdentityManager>,
+    trust_store: Arc<trust::TrustStore>,
+) -> Result<()> {
+    let summary = match &request {
+        SendRequest::File(file_path) => {
+            if !file_path.is_file() {
+                bail!("file does not exist: {}", file_path.display());
+            }
+            file_path.display().to_string()
+        }
+        SendRequest::Text(text) => format!("text ({} bytes)", text.len()),
     };
+
+    let local_endpoint_info = endpoint_info::EndpointInfo::new(&hostname, local_device_type);
+    let selected = discover_and_select_peer(
+        target_filter.as_deref(),
+        &format!("send {summary}"),
+        endpoint_id,
+    )
+    .await?;
 
     println!(
         "Sending {summary} to {} ({})...",
@@ -334,7 +510,6 @@ async fn run_send_cli(
         }
     };
     println!("Transfer complete! (Session PIN was {pin})");
-    mdns.shutdown();
     Ok(())
 }
 
@@ -374,21 +549,23 @@ async fn run_daemon(
         endpoint_id,
         hostname,
     } = ctx;
-    let local_endpoint_info =
-        endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
+    let local_device_type = settings.local_device_type();
+    let local_endpoint_info = endpoint_info::EndpointInfo::new(&hostname, local_device_type);
     let save_dir = settings.download_dir.clone();
     tracing::info!(
-        "loaded device identity {} (hostname={hostname:?}, trusted_devices={}, downloads={})",
+        "loaded device identity {} (hostname={hostname:?}, type={local_device_type:?}, trusted_devices={}, downloads={})",
         identity.key_id_hex(),
         trust_store.trusted_certificates().len(),
         save_dir.display()
     );
     tracing::info!(
-        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={}",
+        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={} relay_to_computers={} advertise_as_tablet={}",
         settings.clipboard_sync_enabled,
         settings.clipboard_sync_computers,
         settings.notification_sync_enabled,
         settings.auto_accept_trusted,
+        settings.relay_to_computers,
+        settings.advertise_as_tablet,
     );
     match opts.pairing_mode {
         PairingMode::Disabled => {
@@ -402,8 +579,23 @@ async fn run_daemon(
         }
     }
 
-    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let port_path = storage::app_data_dir().join("listen_port.txt");
+    let listener = match mdns::load_preferred_port(&port_path) {
+        Some(preferred) => {
+            match TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, preferred))).await {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::debug!(
+                        "preferred TCP port {preferred} unavailable ({e}); binding ephemeral port"
+                    );
+                    TcpListener::bind("0.0.0.0:0").await?
+                }
+            }
+        }
+        None => TcpListener::bind("0.0.0.0:0").await?,
+    };
     let port = listener.local_addr()?.port();
+    mdns::save_preferred_port(&port_path, port);
     // mDNS `enable_addr_auto()` advertises both IPv4 and IPv6 addresses, so
     // listen on IPv6 as well on the same port when supported (on Windows,
     // IPV6_V6ONLY defaults to true so the two listeners do not conflict).
@@ -423,24 +615,32 @@ async fn run_daemon(
     let peers: Arc<RwLock<mdns::PeerRegistry>> = Arc::new(RwLock::new(mdns::PeerRegistry::new()));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(settings.clipboard_sync_enabled));
     let clipboard_sync_computers = Arc::new(AtomicBool::new(settings.clipboard_sync_computers));
+    let relay_to_computers = Arc::new(AtomicBool::new(settings.relay_to_computers));
+    let advertise_as_tablet = Arc::new(AtomicBool::new(settings.advertise_as_tablet));
     let notification_sync_enabled = settings.notification_sync_enabled;
     let auto_accept_trusted = settings.auto_accept_trusted;
     let clipboard_manager = clipboard::ClipboardManager::new();
     let notification_dedup = Arc::new(Mutex::new(notify::NotificationDeduplicator::new()));
-    let clipboard_sync = clipboard_sync::ClipboardSyncCoordinator::new(
-        clipboard_sync_enabled.clone(),
-        clipboard_sync_computers,
-        peers.clone(),
-        trust_store.clone(),
-        identity.clone(),
-        endpoint_id,
-        hostname.clone(),
-    );
+    let clipboard_sync =
+        clipboard_sync::ClipboardSyncCoordinator::new(clipboard_sync::ClipboardSyncConfig {
+            enabled: clipboard_sync_enabled.clone(),
+            include_computers: clipboard_sync_computers,
+            relay_to_computers: relay_to_computers.clone(),
+            peers: peers.clone(),
+            trust_store: trust_store.clone(),
+            identity: identity.clone(),
+            local_endpoint_id: endpoint_id,
+            local_hostname: hostname.clone(),
+            local_device_type,
+        });
+    let clipboard_sync_relay = clipboard_sync.clone();
 
     if let Some(tray) = tray.as_ref() {
         tray.update(|state| {
             state.port = port;
             state.clipboard_sync_enabled = settings.clipboard_sync_enabled;
+            state.relay_to_computers = settings.relay_to_computers;
+            state.advertise_as_tablet = settings.advertise_as_tablet;
         });
     }
 
@@ -562,6 +762,8 @@ async fn run_daemon(
         let tray_handle = tray.clone();
         let peers_cmd = peers.clone();
         let clip_enabled = clipboard_sync_enabled.clone();
+        let relay_enabled = relay_to_computers.clone();
+        let tablet_enabled = advertise_as_tablet.clone();
         let consent_queue_cmd = consent_queue.clone();
         let identity_cmd = identity.clone();
         let trust_cmd = trust_store.clone();
@@ -588,6 +790,51 @@ async fn run_daemon(
                         );
                         if let Some(tray) = tray_handle.as_ref() {
                             tray.update(|state| state.clipboard_sync_enabled = next);
+                        }
+                    }
+                    TrayCommand::ToggleRelayToComputers => {
+                        let next = !relay_enabled.load(Ordering::Relaxed);
+                        relay_enabled.store(next, Ordering::Relaxed);
+                        settings_cmd.relay_to_computers = next;
+                        if let Err(e) = settings_cmd.save(&settings_path_cmd) {
+                            tracing::warn!(
+                                "failed to save settings to {}: {e}",
+                                settings_path_cmd.display()
+                            );
+                        }
+                        tracing::info!(
+                            "relay phone sync to Mac {}",
+                            if next { "enabled" } else { "disabled" }
+                        );
+                        if let Some(tray) = tray_handle.as_ref() {
+                            tray.update(|state| state.relay_to_computers = next);
+                        }
+                    }
+                    TrayCommand::ToggleAdvertiseAsTablet => {
+                        let next = !tablet_enabled.load(Ordering::Relaxed);
+                        tablet_enabled.store(next, Ordering::Relaxed);
+                        settings_cmd.advertise_as_tablet = next;
+                        if let Err(e) = settings_cmd.save(&settings_path_cmd) {
+                            tracing::warn!(
+                                "failed to save settings to {}: {e}",
+                                settings_path_cmd.display()
+                            );
+                        }
+                        tracing::info!(
+                            "advertise as tablet {} (restart QuickDrop to apply)",
+                            if next { "enabled" } else { "disabled" }
+                        );
+                        notify::try_show_status_notification(
+                            "QuickDrop setting saved",
+                            if next {
+                                "Tablet mode enabled"
+                            } else {
+                                "Computer mode enabled"
+                            },
+                            "Restart QuickDrop to apply the new device type",
+                        );
+                        if let Some(tray) = tray_handle.as_ref() {
+                            tray.update(|state| state.advertise_as_tablet = next);
                         }
                     }
                     TrayCommand::ConsentDecision {
@@ -700,6 +947,7 @@ async fn run_daemon(
                 let (stream, remote) = accepted?;
                 tracing::info!("inbound connection from {remote}");
                 let clipboard_manager = clipboard_manager.clone();
+                let clipboard_sync_relay = clipboard_sync_relay.clone();
                 let identity = identity.clone();
                 let trust_store = trust_store.clone();
                 let notification_dedup = notification_dedup.clone();
@@ -714,7 +962,13 @@ async fn run_daemon(
                 };
                 tokio::spawn(async move {
                     match protocol::handle_connection(stream, identity, trust_store, session_cfg).await {
-                        Ok(Some(IncomingEvent::ClipboardText { text, sender_name })) => {
+                        Ok(Some(IncomingEvent::ClipboardText {
+                            text,
+                            sender_name,
+                            sender_fingerprint,
+                            sender_device_type,
+                            is_clipboard_sync,
+                        })) => {
                             tracing::info!(
                                 "incoming clipboard/text from {sender_name} ({} bytes)",
                                 text.len()
@@ -723,6 +977,15 @@ async fn run_daemon(
                                 tracing::warn!("failed to apply remote clipboard text: {e:#}");
                             } else {
                                 notify::try_show_clipboard_notification(&text, Some(&sender_name));
+                            }
+                            if is_clipboard_sync {
+                                clipboard_sync_relay
+                                    .relay_remote_clipboard_to_computers(
+                                        text,
+                                        sender_device_type,
+                                        sender_fingerprint.as_deref(),
+                                    )
+                                    .await;
                             }
                         }
                         Ok(Some(IncomingEvent::Url { url, sender_name })) => {
@@ -753,7 +1016,12 @@ async fn run_daemon(
                                 "Password copied to clipboard",
                             );
                         }
-                        Ok(Some(IncomingEvent::Notification { metadata, sender_name })) => {
+                        Ok(Some(IncomingEvent::Notification {
+                            metadata,
+                            sender_name,
+                            sender_fingerprint,
+                            sender_device_type,
+                        })) => {
                             let formatted =
                                 notify::format_mirrored_notification(&metadata, Some(&sender_name));
                             let should_show = notification_dedup
@@ -768,6 +1036,13 @@ async fn run_daemon(
                                     formatted.title
                                 );
                                 notify::try_show_phone_notification(&formatted);
+                                clipboard_sync_relay
+                                    .relay_remote_notification_to_computers(
+                                        metadata,
+                                        sender_device_type,
+                                        sender_fingerprint.as_deref(),
+                                    )
+                                    .await;
                             } else {
                                 tracing::debug!(
                                     "suppressed duplicate notification ({})",
@@ -842,50 +1117,15 @@ async fn run_daemon(
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("quickdrop_win=debug,info")),
-        )
-        .init();
+    init_tracing();
 
     let Some(opts) = parse_cli_args(std::env::args().skip(1))? else {
         return Ok(());
     };
 
+    shortcut::set_process_app_id();
+
     let data_dir = storage::app_data_dir();
-    let identity = Arc::new(identity::IdentityManager::load_or_create(
-        &data_dir.join("identity.bin"),
-    )?);
-    let trust_store = Arc::new(trust::TrustStore::load(
-        &data_dir.join("trusted_devices.bin"),
-    )?);
-    let endpoint_id = mdns::load_or_create_endpoint_id(&data_dir.join("endpoint_id.txt"))?;
-    let hostname = mdns::local_hostname();
-
-    if let Some(send_path) = opts.send_file {
-        let rt = tokio::runtime::Runtime::new()?;
-        return rt.block_on(run_send_cli(
-            SendRequest::File(send_path),
-            opts.target,
-            endpoint_id,
-            hostname,
-            identity,
-            trust_store,
-        ));
-    }
-    if let Some(send_text) = opts.send_text {
-        let rt = tokio::runtime::Runtime::new()?;
-        return rt.block_on(run_send_cli(
-            SendRequest::Text(send_text),
-            opts.target,
-            endpoint_id,
-            hostname,
-            identity,
-            trust_store,
-        ));
-    }
-
     let settings_path = settings::Settings::default_path();
     let settings = match settings::Settings::load(&settings_path) {
         Ok(loaded) => loaded,
@@ -897,8 +1137,60 @@ fn main() -> Result<()> {
             settings::Settings::default()
         }
     };
+    let local_device_type = settings.local_device_type();
+    let identity = Arc::new(identity::IdentityManager::load_or_create(
+        &data_dir.join("identity.bin"),
+    )?);
+    let trust_store = Arc::new(trust::TrustStore::load(
+        &data_dir.join("trusted_devices.bin"),
+    )?);
+    let endpoint_id = mdns::load_or_create_endpoint_id(&data_dir.join("endpoint_id.txt"))?;
+    let hostname = mdns::local_hostname();
+
+    if let Some(target) = opts.pair_with {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_pair_with_cli(
+            target,
+            opts.pair_use_case,
+            endpoint_id,
+            hostname,
+            local_device_type,
+            identity,
+            trust_store,
+        ));
+    }
+    if let Some(send_path) = opts.send_file {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_send_cli(
+            SendRequest::File(send_path),
+            opts.target,
+            endpoint_id,
+            hostname,
+            local_device_type,
+            identity,
+            trust_store,
+        ));
+    }
+    if let Some(send_text) = opts.send_text {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_send_cli(
+            SendRequest::Text(send_text),
+            opts.target,
+            endpoint_id,
+            hostname,
+            local_device_type,
+            identity,
+            trust_store,
+        ));
+    }
+
+    if let Err(e) = shortcut::ensure_start_menu_shortcut() {
+        tracing::warn!("could not register Start Menu shortcut: {e:#}");
+    }
 
     let clipboard_sync_enabled_initial = settings.clipboard_sync_enabled;
+    let relay_initial = settings.relay_to_computers;
+    let tablet_initial = settings.advertise_as_tablet;
     let ctx = DaemonContext {
         settings,
         settings_path,
@@ -918,6 +1210,8 @@ fn main() -> Result<()> {
         port: 0,
         peers: Vec::new(),
         clipboard_sync_enabled: clipboard_sync_enabled_initial,
+        relay_to_computers: relay_initial,
+        advertise_as_tablet: tablet_initial,
         pending_consent: None,
     };
 
@@ -993,8 +1287,28 @@ mod tests {
         assert!(send_text.send_file.is_none());
         assert_eq!(send_text.target.as_deref(), Some("Mac"));
 
+        let pair_with = parse_cli_args([
+            "--pair-with".to_string(),
+            "MACBOOK".to_string(),
+            "--use-case".to_string(),
+            "notification_sync".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(pair_with.pair_with.as_deref(), Some("MACBOOK"));
+        assert_eq!(pair_with.pair_use_case, PairingUseCase::NotificationSync);
+
         assert!(parse_cli_args(["--help".to_string()]).unwrap().is_none());
         assert!(parse_cli_args(["--pair=bogus".to_string()]).is_err());
+        assert!(parse_cli_args(["--pair-with".to_string()]).is_err());
+        assert!(parse_cli_args([
+            "--pair-with".to_string(),
+            "Mac".to_string(),
+            "--send-text".to_string(),
+            "hi".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(["--use-case".to_string(), "invalid".to_string(),]).is_err());
         assert!(parse_cli_args(["--send".to_string()]).is_err());
         assert!(parse_cli_args(["--send-text".to_string()]).is_err());
         assert!(parse_cli_args([
