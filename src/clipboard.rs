@@ -48,8 +48,7 @@ impl ClipboardManager {
             if *last == text {
                 return Ok(());
             }
-            let previous = std::mem::replace(&mut *last, text.to_string());
-            previous
+            std::mem::replace(&mut *last, text.to_string())
         };
 
         if let Err(e) = set_clipboard_text(text) {

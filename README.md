@@ -25,7 +25,8 @@ are meant to be ported from a local clone of `leonboe1/QuickDrop`.
 
 ## Build and run
 
-Requires a recent stable Rust toolchain (MSVC target) on Windows.
+Requires a recent stable Rust toolchain (MSVC target) on Windows. Tested with
+Rust 1.94.1 and 1.100.1.
 
 ```powershell
 cargo run

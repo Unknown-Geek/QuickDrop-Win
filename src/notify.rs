@@ -5,7 +5,7 @@
 //! once payloads decode cleanly.
 
 use anyhow::{anyhow, Result};
-use winrt_notification::{Duration, Toast};
+use tauri_winrt_notification::{Duration, Toast};
 
 /// Shows an incoming phone notification as a native Windows toast.
 ///
