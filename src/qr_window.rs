@@ -6,6 +6,8 @@
 
 use crate::model::PairingUseCase;
 use crate::pairing::QrMatrix;
+#[cfg(windows)]
+use crate::ui_win::{apply_app_icons, load_app_icon, scale_dpi, system_dpi};
 
 /// Data displayed inside the native QR pairing popup window.
 #[derive(Debug, Clone)]
@@ -57,11 +59,6 @@ fn use_case_label(use_case: PairingUseCase) -> &'static str {
     }
 }
 
-#[cfg(windows)]
-fn scale_dpi(px_96: i32, dpi: i32) -> i32 {
-    (px_96 * dpi.max(96) + 48) / 96
-}
-
 /// Opens the DPI-aware QR pairing popup on a dedicated Win32 UI thread and
 /// returns a [`QrWindowHandle`] to dismiss it when pairing finishes or fails.
 #[cfg(windows)]
@@ -73,10 +70,9 @@ pub fn show_qr_window(
     use std::sync::Arc;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDeviceCaps,
-        GetStockObject, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, DT_CENTER,
-        DT_SINGLELINE, DT_WORDBREAK, HBRUSH, HFONT, LOGPIXELSY, PAINTSTRUCT, TRANSPARENT,
-        WHITE_BRUSH,
+        BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
+        SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, DT_CENTER, DT_SINGLELINE, DT_WORDBREAK,
+        HBRUSH, HFONT, PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -302,14 +298,7 @@ pub fn show_qr_window(
     let hwnd_for_thread = hwnd_slot.clone();
 
     std::thread::spawn(move || unsafe {
-        let screen_dc = GetDC(std::ptr::null_mut());
-        let dpi = if !screen_dc.is_null() {
-            let d = GetDeviceCaps(screen_dc, LOGPIXELSY as i32);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            d.max(96)
-        } else {
-            96
-        };
+        let dpi = system_dpi();
 
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("QuickDropPairingQrWindow");
@@ -319,7 +308,7 @@ pub fn show_qr_window(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
+            hIcon: load_app_icon(hinstance, false),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: GetStockObject(WHITE_BRUSH) as _,
             lpszMenuName: std::ptr::null(),
@@ -449,6 +438,7 @@ pub fn show_qr_window(
             }
             return;
         }
+        apply_app_icons(hwnd, hinstance);
 
         let btn_class = wide("BUTTON");
         let btn_text = wide("Cancel");

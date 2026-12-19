@@ -113,7 +113,7 @@ The optimized binary (`lto = true`, `strip = true`, embedded icon and version in
 To build the per-user Inno Setup installer locally (requires Inno Setup 6):
 
 ```powershell
-iscc /DMyAppVersion=1.0.0 installer\quickdrop.iss
+iscc /DMyAppVersion=1.0.1 installer\quickdrop.iss
 ```
 
 Tagging `v*` triggers `.github/workflows/release.yml`, which builds and attaches `QuickDrop-Setup.exe`, `quickdrop-win-portable.exe`, and their `.sha256` files automatically (marking `v0.*` and `-*` tags as pre-releases).

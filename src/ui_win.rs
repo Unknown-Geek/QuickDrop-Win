@@ -21,6 +21,74 @@ fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
 }
 
+#[cfg(windows)]
+pub(crate) fn scale_dpi(px_96: i32, dpi: i32) -> i32 {
+    (px_96 * dpi.max(96) + 48) / 96
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn system_dpi() -> i32 {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSY};
+
+    let screen_dc = GetDC(std::ptr::null_mut());
+    if !screen_dc.is_null() {
+        let d = GetDeviceCaps(screen_dc, LOGPIXELSY as i32);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        d.max(96)
+    } else {
+        96
+    }
+}
+
+/// Loads the embedded QuickDrop icon (resource ID `1` from `winresource`) at
+/// the requested system icon size using `LR_SHARED` so callers do not destroy it.
+#[cfg(windows)]
+pub(crate) unsafe fn load_app_icon(
+    hinstance: windows_sys::Win32::Foundation::HINSTANCE,
+    small: bool,
+) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON,
+    };
+
+    const APP_ICON_ID: usize = 1;
+    let (cx, cy) = if small {
+        (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+    } else {
+        (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+    };
+    LoadImageW(
+        hinstance,
+        APP_ICON_ID as *const u16,
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_SHARED,
+    ) as _
+}
+
+/// Sets both the large and small window icons on `hwnd` to the embedded
+/// QuickDrop icon so title bars and Alt+Tab render sharply at the active DPI.
+#[cfg(windows)]
+pub(crate) unsafe fn apply_app_icons(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    hinstance: windows_sys::Win32::Foundation::HINSTANCE,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON,
+    };
+
+    let big = load_app_icon(hinstance, false);
+    if !big.is_null() {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+    }
+    let small = load_app_icon(hinstance, true);
+    if !small.is_null() {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+    }
+}
+
 /// Shows a native foreground Win32 approval dialog for an untrusted inbound
 /// file, text, URL, or Wi-Fi transfer with the 4-digit PIN and buttons for
 /// **Accept & Trust**, **Accept Once**, and **Decline**.
@@ -34,14 +102,14 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
-        RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, GWLP_USERDATA,
-        HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-        WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_DISABLED,
-        WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW,
+        PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
+        CREATESTRUCTW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN,
+        SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND,
+        WM_CREATE, WM_DESTROY, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+        WS_CHILD, WS_DISABLED, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
     };
 
     const ID_ACCEPT_TRUST: isize = 101;
@@ -53,6 +121,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
     struct ConsentState {
         req: ConsentDialogRequest,
         decision: ConsentDecision,
+        dpi: i32,
         title_font: HFONT,
         body_font: HFONT,
         pin_font: HFONT,
@@ -76,17 +145,19 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if !ptr.is_null() {
                     let state = &*ptr;
+                    let dpi = state.dpi;
                     let mut rc: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
                     SetBkMode(hdc, TRANSPARENT as i32);
 
+                    let pad_x = scale_dpi(24, dpi);
                     let old_font = SelectObject(hdc, state.title_font as _);
                     SetTextColor(hdc, 0x001F_1A16);
                     let mut title_rc = RECT {
-                        left: 24,
-                        top: 20,
-                        right: rc.right - 24,
-                        bottom: 50,
+                        left: pad_x,
+                        top: scale_dpi(20, dpi),
+                        right: rc.right - pad_x,
+                        bottom: scale_dpi(50, dpi),
                     };
                     let title = wide(&format!("Incoming from {}", state.req.device_name));
                     DrawTextW(
@@ -99,11 +170,12 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
 
                     SelectObject(hdc, state.body_font as _);
                     SetTextColor(hdc, 0x0052_4942);
+                    let desc_pad = scale_dpi(28, dpi);
                     let mut desc_rc = RECT {
-                        left: 28,
-                        top: 56,
-                        right: rc.right - 28,
-                        bottom: 96,
+                        left: desc_pad,
+                        top: scale_dpi(56, dpi),
+                        right: rc.right - desc_pad,
+                        bottom: scale_dpi(96, dpi),
                     };
                     let desc = wide(&state.req.description);
                     DrawTextW(
@@ -117,10 +189,10 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                     SelectObject(hdc, state.pin_font as _);
                     SetTextColor(hdc, 0x00E8_731A);
                     let mut pin_rc = RECT {
-                        left: 24,
-                        top: 102,
-                        right: rc.right - 24,
-                        bottom: 138,
+                        left: pad_x,
+                        top: scale_dpi(102, dpi),
+                        right: rc.right - pad_x,
+                        bottom: scale_dpi(138, dpi),
                     };
                     let pin = wide(&format!("PIN: {}", state.req.pin_code));
                     DrawTextW(
@@ -189,6 +261,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
     }
 
     unsafe {
+        let dpi = system_dpi();
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("QuickDropConsentWindow");
         let wc = WNDCLASSW {
@@ -197,7 +270,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
+            hIcon: load_app_icon(hinstance, false),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: GetStockObject(WHITE_BRUSH) as _,
             lpszMenuName: std::ptr::null(),
@@ -207,7 +280,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
 
         let font_face = wide("Segoe UI");
         let title_font = CreateFontW(
-            -19,
+            -scale_dpi(19, dpi),
             0,
             0,
             0,
@@ -223,7 +296,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             font_face.as_ptr(),
         );
         let body_font = CreateFontW(
-            -13,
+            -scale_dpi(13, dpi),
             0,
             0,
             0,
@@ -239,7 +312,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             font_face.as_ptr(),
         );
         let pin_font = CreateFontW(
-            -24,
+            -scale_dpi(24, dpi),
             0,
             0,
             0,
@@ -261,15 +334,24 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                 accept: false,
                 trust_device: false,
             },
+            dpi,
             title_font,
             body_font,
             pin_font,
         };
 
-        let client_w = 430;
-        let client_h = 208;
-        let win_w = client_w + 16;
-        let win_h = client_h + 39;
+        let client_w = scale_dpi(430, dpi);
+        let client_h = scale_dpi(208, dpi);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let mut win_rc = RECT {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        AdjustWindowRectEx(&mut win_rc, style, 0, 0);
+        let win_w = win_rc.right - win_rc.left;
+        let win_h = win_rc.bottom - win_rc.top;
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let pos_x = ((screen_w - win_w) / 2).max(0);
@@ -280,7 +362,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             0,
             class_name.as_ptr(),
             win_title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            style,
             pos_x,
             pos_y,
             win_w,
@@ -305,20 +387,33 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                 trust_device: false,
             };
         }
+        apply_app_icons(hwnd, hinstance);
 
         let btn_class = wide("BUTTON");
-        let btn_y = 156;
-        let btn_h = 34;
+        let btn_y = scale_dpi(156, dpi);
+        let btn_h = scale_dpi(34, dpi);
         let buttons = [
             (
-                22,
-                134,
+                scale_dpi(22, dpi),
+                scale_dpi(134, dpi),
                 ID_ACCEPT_TRUST,
                 "Accept && Trust",
                 state.req.allows_trust,
             ),
-            (166, 120, ID_ACCEPT_ONCE, "Accept Once", true),
-            (296, 112, ID_DECLINE, "Decline", true),
+            (
+                scale_dpi(166, dpi),
+                scale_dpi(120, dpi),
+                ID_ACCEPT_ONCE,
+                "Accept Once",
+                true,
+            ),
+            (
+                scale_dpi(296, dpi),
+                scale_dpi(112, dpi),
+                ID_DECLINE,
+                "Decline",
+                true,
+            ),
         ];
         for (x, w, id, label, enabled) in buttons {
             let text = wide(label);
@@ -392,5 +487,20 @@ pub fn show_consent_dialog(_req: ConsentDialogRequest) -> ConsentDecision {
     ConsentDecision {
         accept: false,
         trust_device: false,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::scale_dpi;
+
+    #[test]
+    fn scale_dpi_handles_standard_windows_scales() {
+        assert_eq!(scale_dpi(100, 96), 100);
+        assert_eq!(scale_dpi(100, 120), 125);
+        assert_eq!(scale_dpi(100, 144), 150);
+        assert_eq!(scale_dpi(100, 192), 200);
+        // Sub-96 values clamp cleanly to 96 DPI.
+        assert_eq!(scale_dpi(100, 72), 100);
     }
 }
