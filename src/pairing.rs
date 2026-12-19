@@ -1,19 +1,30 @@
-//! QR pairing token helpers and terminal QR rendering, mirroring
-//! `PairingToken.swift` and `PairingQrSheetManager.swift`.
+//! QR pairing token helpers, active pairing session guard, bitmap rendering
+//! for the native Windows QR popup, and terminal fallback rendering.
+//!
+//! Mirrors `PairingToken.swift` and `PairingQrSheetManager.swift` (with a
+//! stricter 2-minute active popup timeout to prevent popup spam on shared Wi-Fi).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use qrcode::{Color, QrCode};
 
 use crate::crypto::{random_bytes, sha256, url_safe_base64_encode};
 use crate::model::PairingUseCase;
+use crate::trust::TrustStore;
 
-/// Controls which incoming QR pairing setup requests are auto-approved.
+/// Maximum lifetime of an active QR pairing popup session.
+pub const ACTIVE_PAIRING_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// Controls which incoming QR pairing setup requests are accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingMode {
-    /// Reject unsolicited pairing setup requests (tell the user to pass `--pair`).
+    /// Reject incoming pairing setup requests.
     Disabled,
-    /// Approve setup requests for either notification sync or clipboard sync.
+    /// Accept setup requests for either notification sync or clipboard sync.
     Any,
-    /// Approve setup requests only for the specified use case.
+    /// Accept setup requests only for the specified use case.
     Only(PairingUseCase),
 }
 
@@ -25,6 +36,171 @@ impl PairingMode {
             Self::Only(allowed) => allowed == use_case,
         }
     }
+}
+
+/// Metadata for the single currently active QR pairing popup session.
+#[derive(Debug, Clone)]
+pub struct ActivePairingSession {
+    pub id: u64,
+    pub peer_fingerprint: String,
+    pub created_at: Instant,
+}
+
+/// Ensures at most one QR pairing popup session is active at a time with a
+/// 2-minute timeout, clearing pending trust entries on cancel or expiry.
+#[derive(Clone)]
+pub struct ActivePairingGuard {
+    inner: Arc<Mutex<Option<ActivePairingSession>>>,
+    next_id: Arc<AtomicU64>,
+    timeout: Duration,
+}
+
+impl Default for ActivePairingGuard {
+    fn default() -> Self {
+        Self::new(ACTIVE_PAIRING_TIMEOUT)
+    }
+}
+
+impl ActivePairingGuard {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            next_id: Arc::new(AtomicU64::new(1)),
+            timeout,
+        }
+    }
+
+    /// Reserves the single active pairing slot, expiring any timed-out session
+    /// first. Returns `None` if another pairing session is still active.
+    pub fn try_begin(&self, peer_fingerprint: &str, trust_store: &TrustStore) -> Option<u64> {
+        let normalized = peer_fingerprint.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            if existing.created_at.elapsed() >= self.timeout {
+                let stale_fp = existing.peer_fingerprint.clone();
+                *guard = None;
+                drop(guard);
+                trust_store.clear_pending_pairing_trust(&stale_fp);
+                guard = self.inner.lock().unwrap();
+            } else {
+                return None;
+            }
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        *guard = Some(ActivePairingSession {
+            id,
+            peer_fingerprint: normalized,
+            created_at: Instant::now(),
+        });
+        Some(id)
+    }
+
+    /// Releases the active slot when the specified session completes pairing.
+    pub fn complete_for_peer(&self, peer_fingerprint: &str) -> Option<u64> {
+        let normalized = peer_fingerprint.trim().to_ascii_lowercase();
+        let mut guard = self.inner.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.peer_fingerprint == normalized)
+        {
+            guard.take().map(|s| s.id)
+        } else {
+            None
+        }
+    }
+
+    /// Cancels `session_id` if it is still active and discards its pending trust entry.
+    pub fn cancel(&self, session_id: u64, trust_store: &TrustStore) -> bool {
+        let expired_fp = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.as_ref().is_some_and(|s| s.id == session_id) {
+                guard.take().map(|s| s.peer_fingerprint)
+            } else {
+                None
+            }
+        };
+        if let Some(fp) = expired_fp {
+            trust_store.clear_pending_pairing_trust(&fp);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the active slot if it has timed out and discards its pending trust entry.
+    #[allow(dead_code)] // Used by timeout helper and tests.
+    pub fn clear_if_expired(&self, trust_store: &TrustStore) -> Option<u64> {
+        let expired = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_some_and(|s| s.created_at.elapsed() >= self.timeout)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(session) = expired {
+            trust_store.clear_pending_pairing_trust(&session.peer_fingerprint);
+            Some(session.id)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn active_id(&self) -> Option<u64> {
+        self.inner.lock().unwrap().as_ref().map(|s| s.id)
+    }
+}
+
+/// Crisp nearest-neighbor 32-bit BGRA QR bitmap with a 4-module white quiet zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Renders `payload` as a high-contrast black-on-white BGRA bitmap scaled by an
+/// exact integer factor so every QR module stays razor-sharp (`>= min_size_px`).
+pub fn render_qr_bitmap(payload: &str, min_size_px: u32) -> Option<QrBitmap> {
+    let code = QrCode::new(payload.as_bytes()).ok()?;
+    let modules = code.width() as u32;
+    let quiet = 4u32;
+    let total_modules = modules + quiet * 2;
+    let scale = min_size_px.max(1).div_ceil(total_modules).max(1);
+    let size = total_modules * scale;
+
+    let mut bgra = vec![255u8; (size * size * 4) as usize];
+    for my in 0..modules {
+        for mx in 0..modules {
+            if code[(mx as usize, my as usize)] == Color::Dark {
+                let start_x = (mx + quiet) * scale;
+                let start_y = (my + quiet) * scale;
+                for dy in 0..scale {
+                    let row = (start_y + dy) * size * 4;
+                    for dx in 0..scale {
+                        let idx = (row + (start_x + dx) * 4) as usize;
+                        bgra[idx] = 0;
+                        bgra[idx + 1] = 0;
+                        bgra[idx + 2] = 0;
+                        bgra[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(QrBitmap {
+        width: size,
+        height: size,
+        bgra,
+    })
 }
 
 pub fn generate_token() -> String {
@@ -179,5 +355,61 @@ mod tests {
         let expected_width = lines[0].chars().count();
         assert!(lines.iter().all(|l| l.chars().count() == expected_width));
         assert!(lines[0].chars().all(|c| c == '█'));
+    }
+
+    #[test]
+    fn qr_bitmap_is_square_high_contrast_with_white_quiet_zone() {
+        let payload = qr_payload(
+            &generate_token(),
+            "aabbccddeeff",
+            PairingUseCase::NotificationSync,
+        );
+        let bmp = render_qr_bitmap(&payload, 280).unwrap();
+        assert_eq!(bmp.width, bmp.height);
+        assert!(bmp.width >= 280);
+        assert_eq!(bmp.bgra.len(), (bmp.width * bmp.height * 4) as usize);
+        // Corner pixel is inside the white quiet zone.
+        assert_eq!(&bmp.bgra[0..4], &[255, 255, 255, 255]);
+        // Must contain pure black modules.
+        assert!(bmp.bgra.chunks_exact(4).any(|px| px == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn active_pairing_guard_enforces_single_session_cancel_and_timeout() {
+        let trust = TrustStore::in_memory();
+        let guard = ActivePairingGuard::new(Duration::from_millis(25));
+
+        let id1 = guard.try_begin("AA11BB22CC33", &trust).unwrap();
+        trust.register_pending_pairing_trust("aa11bb22cc33", "tok1", PairingUseCase::ClipboardSync);
+        // Second peer is rejected while session 1 is active.
+        assert!(guard.try_begin("dd44ee55ff66", &trust).is_none());
+        assert_eq!(guard.active_id(), Some(id1));
+
+        // Canceling clears slot and discards pending trust.
+        assert!(guard.cancel(id1, &trust));
+        assert_eq!(guard.active_id(), None);
+        assert!(!trust.confirm_pending_pairing_trust(
+            "aa11bb22cc33",
+            PairingUseCase::ClipboardSync,
+            &pin_hash("tok1"),
+        ));
+
+        // Expired session is evicted automatically and its pending trust cleared.
+        let id2 = guard.try_begin("112233445566", &trust).unwrap();
+        trust.register_pending_pairing_trust(
+            "112233445566",
+            "tok2",
+            PairingUseCase::NotificationSync,
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        let id3 = guard.try_begin("998877665544", &trust).unwrap();
+        assert_ne!(id2, id3);
+        assert!(!trust.confirm_pending_pairing_trust(
+            "112233445566",
+            PairingUseCase::NotificationSync,
+            &pin_hash("tok2"),
+        ));
+        assert_eq!(guard.complete_for_peer("998877665544"), Some(id3));
+        assert_eq!(guard.active_id(), None);
     }
 }

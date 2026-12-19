@@ -28,9 +28,9 @@ mod storage;
 mod transfer;
 mod tray;
 mod trust;
+mod ui_win;
 mod ukey2;
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -133,7 +133,7 @@ fn init_tracing() {
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
-    pairing_mode: PairingMode,
+    pairing_mode: Option<PairingMode>,
     pair_with: Option<String>,
     pair_use_case: PairingUseCase,
     send_file: Option<PathBuf>,
@@ -145,7 +145,7 @@ struct CliOptions {
 fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOptions>> {
     let mut iter = args.into_iter().peekable();
     let mut opts = CliOptions {
-        pairing_mode: PairingMode::Disabled,
+        pairing_mode: None,
         pair_with: None,
         pair_use_case: PairingUseCase::ClipboardSync,
         send_file: None,
@@ -160,14 +160,15 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                 println!(
                     "Usage: quickdrop-win [OPTIONS]\n\n\
                      Options:\n\
-                       --pair [notification_sync|clipboard_sync]    Approve incoming QR pairing setup requests\n\
-                       --pair-with <name_or_id>                     Initiate QR pairing with a peer (e.g. Mac)\n\
+                       --pair [notification_sync|clipboard_sync]     Force QR pairing acceptance (optional filter)\n\
+                       --no-pair                                     Reject incoming QR pairing setup requests\n\
+                       --pair-with <name_or_id>                      Initiate QR pairing with a peer (e.g. Mac)\n\
                        --use-case <clipboard_sync|notification_sync> Use case for --pair-with (default: clipboard_sync)\n\
-                       --send <path>                                Send a file to a discovered peer and exit\n\
-                       --send-text <text>                           Send plain text to a discovered peer and exit\n\
-                       --to <name_or_id>                            Target peer name or endpoint ID for --send/--send-text\n\
-                       --no-tray                                    Run headless in terminal (stdin consent prompts)\n\
-                       -h, --help                                   Show this help text."
+                       --send <path>                                 Send a file to a discovered peer and exit\n\
+                       --send-text <text>                            Send plain text to a discovered peer and exit\n\
+                       --to <name_or_id>                             Target peer name or endpoint ID for --send/--send-text\n\
+                       --no-tray, --console                          Run headless in terminal (stdin prompts & terminal QR)\n\
+                       -h, --help                                    Show this help text."
                 );
                 return Ok(None);
             }
@@ -175,10 +176,13 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                 let next_use_case = iter.peek().and_then(|s| PairingUseCase::from_raw(s));
                 if let Some(use_case) = next_use_case {
                     let _ = iter.next();
-                    opts.pairing_mode = PairingMode::Only(use_case);
+                    opts.pairing_mode = Some(PairingMode::Only(use_case));
                 } else {
-                    opts.pairing_mode = PairingMode::Any;
+                    opts.pairing_mode = Some(PairingMode::Any);
                 }
+            }
+            "--no-pair" => {
+                opts.pairing_mode = Some(PairingMode::Disabled);
             }
             other if other.starts_with("--pair=") => {
                 let raw = &other["--pair=".len()..];
@@ -187,7 +191,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                         "invalid --pair value {raw:?} (expected `notification_sync` or `clipboard_sync`)"
                     );
                 };
-                opts.pairing_mode = PairingMode::Only(use_case);
+                opts.pairing_mode = Some(PairingMode::Only(use_case));
             }
             "--pair-with" => {
                 let Some(target) = iter.next() else {
@@ -224,7 +228,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                 };
                 opts.target = Some(target);
             }
-            "--no-tray" => {
+            "--no-tray" | "--console" => {
                 opts.no_tray = true;
             }
             other => bail!("unknown argument {other:?} (run with --help for usage)"),
@@ -239,13 +243,6 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
     }
 
     Ok(Some(opts))
-}
-
-#[derive(Default)]
-struct ConsentQueue {
-    next_id: u64,
-    active: Option<(u64, ConsentPromptRequest)>,
-    waiting: VecDeque<(u64, ConsentPromptRequest)>,
 }
 
 fn peer_menu_entries(registry: &mdns::PeerRegistry) -> Vec<(String, String)> {
@@ -559,25 +556,46 @@ async fn run_daemon(
         save_dir.display()
     );
     tracing::info!(
-        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={} relay_to_computers={} advertise_as_tablet={}",
+        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={} allow_pairing_requests={} relay_to_computers={} advertise_as_tablet={}",
         settings.clipboard_sync_enabled,
         settings.clipboard_sync_computers,
         settings.notification_sync_enabled,
         settings.auto_accept_trusted,
+        settings.allow_pairing_requests,
         settings.relay_to_computers,
         settings.advertise_as_tablet,
     );
-    match opts.pairing_mode {
+    let initial_pairing_mode = opts
+        .pairing_mode
+        .unwrap_or(if settings.allow_pairing_requests {
+            PairingMode::Any
+        } else {
+            PairingMode::Disabled
+        });
+    match initial_pairing_mode {
         PairingMode::Disabled => {
-            tracing::info!("pairing mode disabled (run with `--pair` to approve QR pairing)");
+            tracing::info!(
+                "inbound pairing requests disabled (enable via tray menu or allow_pairing_requests)"
+            );
         }
         PairingMode::Any => {
-            tracing::info!("pairing mode active (any use case)");
+            tracing::info!("inbound pairing requests enabled (any use case)");
         }
         PairingMode::Only(use_case) => {
-            tracing::info!("pairing mode active ({})", use_case.raw_value());
+            tracing::info!(
+                "inbound pairing requests enabled ({})",
+                use_case.raw_value()
+            );
         }
     }
+    let pairing_mode_state = Arc::new(Mutex::new(initial_pairing_mode));
+    let allow_pairing_state = Arc::new(AtomicBool::new(!matches!(
+        initial_pairing_mode,
+        PairingMode::Disabled
+    )));
+    let active_pairing = pairing::ActivePairingGuard::default();
+    let active_qr_window: Arc<Mutex<Option<(u64, ui_win::QrWindowHandle)>>> =
+        Arc::new(Mutex::new(None));
 
     let port_path = storage::app_data_dir().join("listen_port.txt");
     let listener = match mdns::load_preferred_port(&port_path) {
@@ -636,9 +654,11 @@ async fn run_daemon(
     let clipboard_sync_relay = clipboard_sync.clone();
 
     if let Some(tray) = tray.as_ref() {
+        let allow_pairing_initial = allow_pairing_state.load(Ordering::Relaxed);
         tray.update(|state| {
             state.port = port;
             state.clipboard_sync_enabled = settings.clipboard_sync_enabled;
+            state.allow_pairing_requests = allow_pairing_initial;
             state.relay_to_computers = settings.relay_to_computers;
             state.advertise_as_tablet = settings.advertise_as_tablet;
         });
@@ -715,41 +735,36 @@ async fn run_daemon(
         }
     });
 
-    // Handle consent queue (tray menu + toast in tray mode; stdin in CLI mode).
-    let consent_queue = Arc::new(Mutex::new(ConsentQueue::default()));
-    let consent_queue_rx = consent_queue.clone();
+    // Handle consent requests (native foreground Win32 dialog in tray mode; stdin in CLI mode).
     let tray_consent = tray.clone();
     tokio::spawn(async move {
         while let Some(req) = consent_rx.recv().await {
             if let Some(tray) = tray_consent.as_ref() {
-                notify::try_show_incoming_transfer_prompt(
-                    &req.device_name,
-                    &req.pin_code,
-                    &req.description,
-                );
                 tracing::info!(
-                    "awaiting tray approval from {} (PIN {}): {}",
+                    "showing approval dialog for {} (PIN {}): {}",
                     req.device_name,
                     req.pin_code,
                     req.description
                 );
-                let mut q = consent_queue_rx.lock().unwrap();
-                let id = q.next_id;
-                q.next_id += 1;
-                if q.active.is_none() {
-                    let info = TrayConsentInfo {
-                        id,
-                        device_name: req.device_name.clone(),
-                        pin_code: req.pin_code.clone(),
-                        description: req.description.clone(),
-                        allows_trust: req.allows_trust,
-                    };
-                    q.active = Some((id, req));
-                    drop(q);
-                    tray.update(|state| state.pending_consent = Some(info));
-                } else {
-                    q.waiting.push_back((id, req));
-                }
+                let info = TrayConsentInfo {
+                    device_name: req.device_name.clone(),
+                    pin_code: req.pin_code.clone(),
+                    description: req.description.clone(),
+                };
+                tray.update(|state| state.pending_consent = Some(info));
+                let tray_after = tray.clone();
+                let dialog_req = ui_win::ConsentDialogRequest {
+                    device_name: req.device_name,
+                    pin_code: req.pin_code,
+                    description: req.description,
+                    allows_trust: req.allows_trust,
+                };
+                let response_tx = req.response_tx;
+                std::thread::spawn(move || {
+                    let decision = ui_win::show_consent_dialog(dialog_req);
+                    tray_after.update(|state| state.pending_consent = None);
+                    let _ = response_tx.send(decision);
+                });
             } else {
                 spawn_cli_consent_prompt(req);
             }
@@ -762,18 +777,74 @@ async fn run_daemon(
         let tray_handle = tray.clone();
         let peers_cmd = peers.clone();
         let clip_enabled = clipboard_sync_enabled.clone();
+        let allow_pairing_cmd = allow_pairing_state.clone();
+        let pairing_mode_cmd = pairing_mode_state.clone();
+        let active_pairing_cmd = active_pairing.clone();
+        let active_qr_cmd = active_qr_window.clone();
         let relay_enabled = relay_to_computers.clone();
         let tablet_enabled = advertise_as_tablet.clone();
-        let consent_queue_cmd = consent_queue.clone();
         let identity_cmd = identity.clone();
         let trust_cmd = trust_store.clone();
         let ep_info_cmd = local_endpoint_info.clone();
         let save_dir_cmd = save_dir.clone();
+        let hostname_cmd = hostname.clone();
         let mut settings_cmd = settings.clone();
         let settings_path_cmd = settings_path.clone();
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
+                    TrayCommand::PairNewDevice => {
+                        allow_pairing_cmd.store(true, Ordering::Relaxed);
+                        if let Ok(mut mode) = pairing_mode_cmd.lock() {
+                            *mode = PairingMode::Any;
+                        }
+                        if !settings_cmd.allow_pairing_requests {
+                            settings_cmd.allow_pairing_requests = true;
+                            if let Err(e) = settings_cmd.save(&settings_path_cmd) {
+                                tracing::warn!(
+                                    "failed to save settings to {}: {e}",
+                                    settings_path_cmd.display()
+                                );
+                            }
+                        }
+                        if let Some(tray) = tray_handle.as_ref() {
+                            tray.update(|state| state.allow_pairing_requests = true);
+                        }
+                        ui_win::show_pair_instructions_dialog(&hostname_cmd);
+                    }
+                    TrayCommand::ToggleAllowPairingRequests => {
+                        let next = !allow_pairing_cmd.load(Ordering::Relaxed);
+                        allow_pairing_cmd.store(next, Ordering::Relaxed);
+                        if let Ok(mut mode) = pairing_mode_cmd.lock() {
+                            *mode = if next {
+                                PairingMode::Any
+                            } else {
+                                PairingMode::Disabled
+                            };
+                        }
+                        settings_cmd.allow_pairing_requests = next;
+                        if let Err(e) = settings_cmd.save(&settings_path_cmd) {
+                            tracing::warn!(
+                                "failed to save settings to {}: {e}",
+                                settings_path_cmd.display()
+                            );
+                        }
+                        if !next {
+                            if let Some((session_id, handle)) =
+                                active_qr_cmd.lock().ok().and_then(|mut g| g.take())
+                            {
+                                active_pairing_cmd.cancel(session_id, &trust_cmd);
+                                handle.close();
+                            }
+                        }
+                        tracing::info!(
+                            "inbound pairing requests {}",
+                            if next { "enabled" } else { "disabled" }
+                        );
+                        if let Some(tray) = tray_handle.as_ref() {
+                            tray.update(|state| state.allow_pairing_requests = next);
+                        }
+                    }
                     TrayCommand::ToggleClipboardSync => {
                         let next = !clip_enabled.load(Ordering::Relaxed);
                         clip_enabled.store(next, Ordering::Relaxed);
@@ -835,47 +906,6 @@ async fn run_daemon(
                         );
                         if let Some(tray) = tray_handle.as_ref() {
                             tray.update(|state| state.advertise_as_tablet = next);
-                        }
-                    }
-                    TrayCommand::ConsentDecision {
-                        id,
-                        accept,
-                        trust_device,
-                    } => {
-                        let (decision_tx, next_info) = {
-                            let mut q = consent_queue_cmd.lock().unwrap();
-                            let tx = if q.active.as_ref().is_some_and(|(aid, _)| *aid == id) {
-                                q.active.take().map(|(_, req)| req.response_tx)
-                            } else {
-                                None
-                            };
-                            let next = if q.active.is_none() {
-                                if let Some((nid, nreq)) = q.waiting.pop_front() {
-                                    let info = TrayConsentInfo {
-                                        id: nid,
-                                        device_name: nreq.device_name.clone(),
-                                        pin_code: nreq.pin_code.clone(),
-                                        description: nreq.description.clone(),
-                                        allows_trust: nreq.allows_trust,
-                                    };
-                                    q.active = Some((nid, nreq));
-                                    Some(info)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            (tx, next)
-                        };
-                        if let Some(tx) = decision_tx {
-                            let _ = tx.send(ConsentDecision {
-                                accept,
-                                trust_device,
-                            });
-                        }
-                        if let Some(tray) = tray_handle.as_ref() {
-                            tray.update(|state| state.pending_consent = next_info);
                         }
                     }
                     TrayCommand::SendFile {
@@ -952,8 +982,17 @@ async fn run_daemon(
                 let trust_store = trust_store.clone();
                 let notification_dedup = notification_dedup.clone();
                 let save_dir = save_dir.clone();
+                let current_pairing_mode = pairing_mode_state
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(PairingMode::Disabled);
+                let active_pairing_conn = active_pairing.clone();
+                let active_qr_conn = active_qr_window.clone();
+                let trust_for_qr = trust_store.clone();
+                let use_gui_qr = tray.is_some() && cfg!(windows);
                 let session_cfg = SessionConfig {
-                    pairing_mode: opts.pairing_mode,
+                    pairing_mode: current_pairing_mode,
+                    active_pairing: active_pairing_conn.clone(),
                     clipboard_sync_enabled: clipboard_sync_enabled.load(Ordering::Relaxed),
                     notification_sync_enabled,
                     auto_accept_trusted,
@@ -1050,25 +1089,88 @@ async fn run_daemon(
                                 );
                             }
                         }
-                        Ok(Some(IncomingEvent::PairingQrReady { device_name, use_case, uri })) => {
-                            println!(
-                                "\n=== QuickDrop Pairing Request ===\nDevice:   {device_name}\nUse case: {}\nScan this QR code on your device (valid for 5 minutes):\n",
+                        Ok(Some(IncomingEvent::PairingQrReady {
+                            session_id,
+                            device_name,
+                            fingerprint,
+                            pin_code,
+                            use_case,
+                            uri,
+                        })) => {
+                            tracing::info!(
+                                "opening QR pairing prompt for {device_name} ({fingerprint}, {}, PIN {pin_code})",
                                 use_case.raw_value()
                             );
-                            if let Some(qr) = pairing::render_terminal_qr(&uri) {
-                                print!("{qr}");
+                            if use_gui_qr {
+                                if let Some(bitmap) = pairing::render_qr_bitmap(&uri, 280) {
+                                    let active_pairing_cancel = active_pairing_conn.clone();
+                                    let active_qr_cancel = active_qr_conn.clone();
+                                    let trust_cancel = trust_for_qr.clone();
+                                    let handle = ui_win::show_qr_window(
+                                        ui_win::QrPopupRequest {
+                                            device_name,
+                                            use_case,
+                                            pin_code,
+                                            bitmap,
+                                        },
+                                        move || {
+                                            if active_pairing_cancel
+                                                .cancel(session_id, &trust_cancel)
+                                            {
+                                                tracing::info!(
+                                                    "QR pairing session {session_id} canceled or timed out"
+                                                );
+                                            }
+                                            if let Ok(mut slot) = active_qr_cancel.lock() {
+                                                if slot.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                                                    *slot = None;
+                                                }
+                                            }
+                                        },
+                                    );
+                                    if let Ok(mut slot) = active_qr_conn.lock() {
+                                        *slot = Some((session_id, handle));
+                                    }
+                                } else {
+                                    active_pairing_conn.cancel(session_id, &trust_for_qr);
+                                    tracing::warn!("failed to render pairing QR bitmap");
+                                }
+                            } else {
+                                println!(
+                                    "\n=== QuickDrop Pairing Request ===\nDevice:   {device_name}\nUse case: {}\nPIN:      {pin_code}\nScan this QR code on your device (expires in 2 minutes):\n",
+                                    use_case.raw_value()
+                                );
+                                if let Some(qr) = pairing::render_terminal_qr(&uri) {
+                                    print!("{qr}");
+                                }
+                                println!("\nURI: {uri}\n=================================\n");
                             }
-                            println!("\nURI: {uri}\n=================================\n");
                         }
                         Ok(Some(IncomingEvent::PairingConfirmed { device_name, fingerprint, use_case })) => {
+                            if let Some((_, handle)) =
+                                active_qr_conn.lock().ok().and_then(|mut slot| slot.take())
+                            {
+                                handle.close();
+                            }
+                            let label = match use_case {
+                                PairingUseCase::NotificationSync => "Notification Sync",
+                                PairingUseCase::ClipboardSync => "Clipboard Sync",
+                            };
                             tracing::info!(
                                 "paired with {device_name} (fingerprint={fingerprint}) for {}",
                                 use_case.raw_value()
                             );
-                            println!(
-                                "\n[Paired] {device_name} ({fingerprint}) granted {}\n",
-                                use_case.raw_value()
+                            notify::try_show_status_notification(
+                                "Paired",
+                                &device_name,
+                                &format!("{label} is now enabled"),
                             );
+                            if !use_gui_qr {
+                                println!(
+                                    "\n[Paired] {device_name} ({fingerprint}) granted {}\n",
+                                    use_case.raw_value()
+                                );
+                            }
                         }
                         Ok(Some(IncomingEvent::FileTransferComplete { sender_name, saved_files })) => {
                             let summary = if saved_files.len() == 1 {
@@ -1189,6 +1291,15 @@ fn main() -> Result<()> {
     }
 
     let clipboard_sync_enabled_initial = settings.clipboard_sync_enabled;
+    let allow_pairing_initial = !matches!(
+        opts.pairing_mode
+            .unwrap_or(if settings.allow_pairing_requests {
+                PairingMode::Any
+            } else {
+                PairingMode::Disabled
+            }),
+        PairingMode::Disabled
+    );
     let relay_initial = settings.relay_to_computers;
     let tablet_initial = settings.advertise_as_tablet;
     let ctx = DaemonContext {
@@ -1210,6 +1321,7 @@ fn main() -> Result<()> {
         port: 0,
         peers: Vec::new(),
         clipboard_sync_enabled: clipboard_sync_enabled_initial,
+        allow_pairing_requests: allow_pairing_initial,
         relay_to_computers: relay_initial,
         advertise_as_tablet: tablet_initial,
         pending_consent: None,
@@ -1239,19 +1351,25 @@ mod tests {
     #[test]
     fn cli_args_parse_modes_and_send() {
         let default = parse_cli_args(Vec::<String>::new()).unwrap().unwrap();
-        assert_eq!(default.pairing_mode, PairingMode::Disabled);
+        assert_eq!(default.pairing_mode, None);
         assert!(!default.no_tray);
         assert!(default.send_file.is_none());
 
+        let no_pair = parse_cli_args(["--no-pair".to_string()]).unwrap().unwrap();
+        assert_eq!(no_pair.pairing_mode, Some(PairingMode::Disabled));
+
+        let console = parse_cli_args(["--console".to_string()]).unwrap().unwrap();
+        assert!(console.no_tray);
+
         let pair = parse_cli_args(["--pair".to_string()]).unwrap().unwrap();
-        assert_eq!(pair.pairing_mode, PairingMode::Any);
+        assert_eq!(pair.pairing_mode, Some(PairingMode::Any));
 
         let pair_clip = parse_cli_args(["--pair".to_string(), "clipboard_sync".to_string()])
             .unwrap()
             .unwrap();
         assert_eq!(
             pair_clip.pairing_mode,
-            PairingMode::Only(PairingUseCase::ClipboardSync)
+            Some(PairingMode::Only(PairingUseCase::ClipboardSync))
         );
 
         let pair_eq = parse_cli_args(["--pair=notification_sync".to_string()])
@@ -1259,7 +1377,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pair_eq.pairing_mode,
-            PairingMode::Only(PairingUseCase::NotificationSync)
+            Some(PairingMode::Only(PairingUseCase::NotificationSync))
         );
 
         let send = parse_cli_args([

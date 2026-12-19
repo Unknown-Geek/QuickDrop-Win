@@ -167,22 +167,6 @@ pub fn try_show_clipboard_notification(clipboard_text: &str, sender_device_name:
     }
 }
 
-/// Shows a toast alerting the user that an incoming transfer needs approval in
-/// the QuickDrop system tray menu.
-pub fn try_show_incoming_transfer_prompt(device_name: &str, pin_code: &str, description: &str) {
-    if let Err(e) = Toast::new(APP_USER_MODEL_ID)
-        .title(&format!("QuickDrop | PIN: {pin_code}"))
-        .text1(description)
-        .text2(&format!(
-            "From {device_name} — use the QuickDrop tray icon to Accept, Trust, or Decline"
-        ))
-        .duration(Duration::Long)
-        .show()
-    {
-        tracing::warn!("could not display transfer prompt toast from {device_name}: {e:?}");
-    }
-}
-
 /// Shows a completion toast for received files, URLs, or Wi-Fi credentials.
 pub fn try_show_status_notification(title: &str, line1: &str, line2: &str) {
     if let Err(e) = Toast::new(APP_USER_MODEL_ID)

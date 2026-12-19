@@ -28,7 +28,7 @@ use crate::identity::IdentityManager;
 use crate::model::{
     DeviceType, FileMetadata, PairingUseCase, RemoteDeviceInfo, TransferMetadata, TransferType,
 };
-use crate::pairing::{self, PairingMode};
+use crate::pairing::{self, ActivePairingGuard, PairingMode};
 use crate::proto::nearby_connections::{
     offline_frame,
     payload_transfer_frame::{
@@ -74,6 +74,7 @@ pub struct ConsentPromptRequest {
 #[derive(Clone)]
 pub struct SessionConfig {
     pub pairing_mode: PairingMode,
+    pub active_pairing: ActivePairingGuard,
     pub clipboard_sync_enabled: bool,
     pub notification_sync_enabled: bool,
     pub auto_accept_trusted: bool,
@@ -107,7 +108,10 @@ pub enum IncomingEvent {
         sender_device_type: DeviceType,
     },
     PairingQrReady {
+        session_id: u64,
         device_name: String,
+        fingerprint: String,
+        pin_code: String,
         use_case: PairingUseCase,
         uri: String,
     },
@@ -663,6 +667,7 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
             trusted_device.key_fingerprint = Some(secret_id_hex.clone());
             trust_store.add_trusted(&peer_cert, &trusted_device, &[use_case]);
         }
+        config.active_pairing.complete_for_peer(&secret_id_hex);
 
         session
             .send_connection_response(SharingResponseStatus::Accept)
@@ -683,8 +688,7 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
         };
         if !pairing_mode.allows(use_case) {
             tracing::warn!(
-                "pairing setup request for {} from {device_name} rejected (run with `--pair` or `--pair {}` to approve)",
-                use_case.raw_value(),
+                "pairing setup request for {} from {device_name} rejected (allow_pairing_requests is off or restricted)",
                 use_case.raw_value(),
             );
             reject_and_close(session, SharingResponseStatus::Reject).await;
@@ -700,18 +704,29 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
             reject_and_close(session, SharingResponseStatus::Reject).await;
             return Ok(None);
         };
+        let Some(session_id) = config.active_pairing.try_begin(&secret_id_hex, trust_store) else {
+            tracing::warn!(
+                "rejecting pairing setup request from {device_name}: another QR pairing session is already active"
+            );
+            reject_and_close(session, SharingResponseStatus::Reject).await;
+            return Ok(None);
+        };
 
         let token = pairing::generate_token();
         let receiver_fp = identity.key_id_hex();
         let uri = pairing::qr_payload(&token, &receiver_fp, use_case);
         trust_store.register_pending_pairing_trust(&secret_id_hex, &token, use_case);
+        let pin_code = session.pin_code().unwrap_or("?").to_string();
 
         session
             .send_connection_response(SharingResponseStatus::Accept)
             .await?;
         let _ = session.send_disconnection().await;
         return Ok(Some(IncomingEvent::PairingQrReady {
+            session_id,
             device_name: device_name.to_string(),
+            fingerprint: secret_id_hex,
+            pin_code,
             use_case,
             uri,
         }));
@@ -1445,6 +1460,7 @@ mod tests {
         (
             SessionConfig {
                 pairing_mode,
+                active_pairing: ActivePairingGuard::default(),
                 clipboard_sync_enabled,
                 notification_sync_enabled: true,
                 auto_accept_trusted: true,
@@ -1503,18 +1519,46 @@ mod tests {
             .unwrap();
         phone_task_1.await.unwrap();
 
-        let qr_uri = match event {
+        let (session_id, qr_fp, qr_uri) = match event {
             IncomingEvent::PairingQrReady {
+                session_id,
                 device_name,
+                fingerprint,
+                pin_code,
                 use_case,
                 uri,
             } => {
                 assert_eq!(device_name, "My Pixel");
                 assert_eq!(use_case, PairingUseCase::ClipboardSync);
-                uri
+                assert_eq!(pin_code.len(), 4);
+                (session_id, fingerprint, uri)
             }
             other => panic!("expected PairingQrReady, got {other:?}"),
         };
+        assert_eq!(cfg.active_pairing.active_id(), Some(session_id));
+
+        // Second concurrent setup request is rejected while the first QR session is active.
+        let (c_busy, s_busy) = tokio::io::duplex(64 * 1024);
+        let intruder_id = IdentityManager::ephemeral();
+        let intruder_task = tokio::spawn(async move {
+            let err = send_pairing_setup_stream(
+                c_busy,
+                b"IN01",
+                &endpoint("Intruder", DeviceType::Phone),
+                &intruder_id,
+                &TrustStore::in_memory(),
+                PairingUseCase::NotificationSync,
+            )
+            .await
+            .unwrap_err();
+            assert!(is_user_rejection(&err));
+        });
+        assert!(handle_session(s_busy, &pc_id, &pc_trust, &cfg)
+            .await
+            .unwrap()
+            .is_none());
+        intruder_task.await.unwrap();
+        assert_eq!(cfg.active_pairing.active_id(), Some(session_id));
 
         let (c2, s2) = tokio::io::duplex(64 * 1024);
         let pc_device = device("My Windows PC", DeviceType::Computer);
@@ -1545,6 +1589,7 @@ mod tests {
                 use_case,
             } => {
                 assert_eq!(device_name, "My Pixel");
+                assert_eq!(fingerprint, qr_fp);
                 assert_eq!(use_case, PairingUseCase::ClipboardSync);
                 assert!(
                     pc_trust.has_use_case_grant(PairingUseCase::ClipboardSync, Some(&fingerprint))
@@ -1552,6 +1597,7 @@ mod tests {
             }
             other => panic!("expected PairingConfirmed, got {other:?}"),
         }
+        assert_eq!(cfg.active_pairing.active_id(), None);
         phone_task_2.await.unwrap();
     }
 

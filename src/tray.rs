@@ -15,37 +15,30 @@ pub struct TrayState {
     pub port: u16,
     pub peers: Vec<(String, String)>,
     pub clipboard_sync_enabled: bool,
+    pub allow_pairing_requests: bool,
     pub relay_to_computers: bool,
     pub advertise_as_tablet: bool,
     pub pending_consent: Option<TrayConsentInfo>,
 }
 
-/// Incoming transfer summary displayed in the tray menu while waiting for
-/// user approval.
+/// Incoming transfer summary displayed in the tray menu/tooltip while waiting
+/// for user approval.
 #[derive(Debug, Clone)]
 pub struct TrayConsentInfo {
-    pub id: u64,
     pub device_name: String,
     pub pin_code: String,
     pub description: String,
-    pub allows_trust: bool,
 }
 
 /// User actions emitted by the tray menu back to the async coordinator.
 #[derive(Debug)]
 pub enum TrayCommand {
+    PairNewDevice,
+    ToggleAllowPairingRequests,
     ToggleClipboardSync,
     ToggleRelayToComputers,
     ToggleAdvertiseAsTablet,
-    ConsentDecision {
-        id: u64,
-        accept: bool,
-        trust_device: bool,
-    },
-    SendFile {
-        endpoint_id: String,
-        path: PathBuf,
-    },
+    SendFile { endpoint_id: String, path: PathBuf },
     OpenDownloads,
     Quit,
 }
@@ -145,12 +138,11 @@ pub fn run_tray_loop(
 
     const WM_TRAY_REFRESH: u32 = WM_APP + 1;
 
+    const ID_PAIR_NEW_DEVICE: &str = "pair_new_device";
+    const ID_ALLOW_PAIRING_TOGGLE: &str = "allow_pairing_toggle";
     const ID_CLIPBOARD_TOGGLE: &str = "clipboard_toggle";
     const ID_RELAY_TOGGLE: &str = "relay_toggle";
     const ID_TABLET_MODE_TOGGLE: &str = "tablet_mode_toggle";
-    const ID_ACCEPT_ONCE: &str = "consent_accept_once";
-    const ID_ACCEPT_TRUST: &str = "consent_accept_trust";
-    const ID_DECLINE: &str = "consent_decline";
     const ID_OPEN_DOWNLOADS: &str = "open_downloads";
     const ID_QUIT: &str = "quit";
     const ID_SEND_PREFIX: &str = "send:";
@@ -183,28 +175,20 @@ pub fn run_tray_loop(
         if let Some(consent) = snapshot.pending_consent.as_ref() {
             let header = MenuItem::new(
                 format!(
-                    "Incoming from {} (PIN: {})",
+                    "Approval open: {} (PIN {})",
                     consent.device_name, consent.pin_code
                 ),
                 false,
                 None,
             );
             let desc = MenuItem::new(&consent.description, false, None);
-            let accept_once = MenuItem::with_id(ID_ACCEPT_ONCE, "Accept Once", true, None);
-            let accept_trust = MenuItem::with_id(
-                ID_ACCEPT_TRUST,
-                "Accept & Trust Device",
-                consent.allows_trust,
-                None,
-            );
-            let decline = MenuItem::with_id(ID_DECLINE, "Decline", true, None);
             let _ = menu.append(&header);
             let _ = menu.append(&desc);
-            let _ = menu.append(&accept_once);
-            let _ = menu.append(&accept_trust);
-            let _ = menu.append(&decline);
             let _ = menu.append(&PredefinedMenuItem::separator());
         }
+
+        let pair_item = MenuItem::with_id(ID_PAIR_NEW_DEVICE, "Pair New Device...", true, None);
+        let _ = menu.append(&pair_item);
 
         let clipboard_item = CheckMenuItem::with_id(
             ID_CLIPBOARD_TOGGLE,
@@ -214,6 +198,15 @@ pub fn run_tray_loop(
             None,
         );
         let _ = menu.append(&clipboard_item);
+
+        let allow_pairing_item = CheckMenuItem::with_id(
+            ID_ALLOW_PAIRING_TOGGLE,
+            "Allow Pairing Requests",
+            true,
+            snapshot.allow_pairing_requests,
+            None,
+        );
+        let _ = menu.append(&allow_pairing_item);
 
         let advanced_menu = Submenu::new("Advanced (Mac)", true);
         let relay_item = CheckMenuItem::with_id(
@@ -279,7 +272,11 @@ pub fn run_tray_loop(
     loop {
         while let Ok(event) = menu_events.try_recv() {
             let id = event.id.as_ref();
-            if id == ID_CLIPBOARD_TOGGLE {
+            if id == ID_PAIR_NEW_DEVICE {
+                let _ = cmd_tx.send(TrayCommand::PairNewDevice);
+            } else if id == ID_ALLOW_PAIRING_TOGGLE {
+                let _ = cmd_tx.send(TrayCommand::ToggleAllowPairingRequests);
+            } else if id == ID_CLIPBOARD_TOGGLE {
                 let _ = cmd_tx.send(TrayCommand::ToggleClipboardSync);
             } else if id == ID_RELAY_TOGGLE {
                 let _ = cmd_tx.send(TrayCommand::ToggleRelayToComputers);
@@ -290,23 +287,6 @@ pub fn run_tray_loop(
             } else if id == ID_QUIT {
                 let _ = cmd_tx.send(TrayCommand::Quit);
                 return Ok(());
-            } else if id == ID_ACCEPT_ONCE || id == ID_ACCEPT_TRUST || id == ID_DECLINE {
-                let pending_id = state
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.pending_consent.as_ref().map(|c| c.id));
-                if let Some(consent_id) = pending_id {
-                    let (accept, trust_device) = match id {
-                        ID_ACCEPT_ONCE => (true, false),
-                        ID_ACCEPT_TRUST => (true, true),
-                        _ => (false, false),
-                    };
-                    let _ = cmd_tx.send(TrayCommand::ConsentDecision {
-                        id: consent_id,
-                        accept,
-                        trust_device,
-                    });
-                }
             } else if let Some(endpoint_id) = send_targets.get(id).cloned() {
                 let tx = cmd_tx.clone();
                 std::thread::spawn(move || {

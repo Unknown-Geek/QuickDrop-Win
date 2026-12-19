@@ -30,6 +30,11 @@ pub struct Settings {
     pub notification_sync_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_accept_trusted: bool,
+    /// Accept inbound QR pairing setup requests (`PairingMetadata`).
+    /// Enabled by default; trust is still granted only after scanning the QR
+    /// code shown on this screen.
+    #[serde(default = "default_true")]
+    pub allow_pairing_requests: bool,
     /// Forward incoming phone/tablet notifications and `REMOTE_COPY` clipboard
     /// updates to trusted `DeviceType::Computer` peers (off by default).
     #[serde(default)]
@@ -49,6 +54,7 @@ impl Default for Settings {
             clipboard_sync_computers: true,
             notification_sync_enabled: true,
             auto_accept_trusted: true,
+            allow_pairing_requests: true,
             relay_to_computers: false,
             advertise_as_tablet: false,
             download_dir: default_download_dir(),
@@ -109,6 +115,7 @@ mod tests {
         assert!(loaded.clipboard_sync_computers);
         assert!(loaded.notification_sync_enabled);
         assert!(loaded.auto_accept_trusted);
+        assert!(loaded.allow_pairing_requests);
         assert!(!loaded.relay_to_computers);
         assert!(!loaded.advertise_as_tablet);
         assert_eq!(loaded.local_device_type(), DeviceType::Computer);
@@ -126,6 +133,7 @@ mod tests {
             clipboard_sync_computers: false,
             notification_sync_enabled: true,
             auto_accept_trusted: false,
+            allow_pairing_requests: false,
             relay_to_computers: true,
             advertise_as_tablet: true,
             download_dir: PathBuf::from(r"C:\Temp\QuickDrop"),
@@ -141,6 +149,7 @@ mod tests {
         assert!(partial.clipboard_sync_enabled);
         assert!(partial.notification_sync_enabled);
         assert!(partial.auto_accept_trusted);
+        assert!(partial.allow_pairing_requests);
         assert!(!partial.relay_to_computers);
         assert!(!partial.advertise_as_tablet);
 
