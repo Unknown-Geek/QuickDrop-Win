@@ -1272,6 +1272,93 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OutboundSession<S> {
         self.transport.send_disconnection().await
     }
 
+    /// Waits for the receiver's `ConnectionResponse` transfer-setup frame
+    /// after sending an `Introduction`.
+    pub async fn wait_for_transfer_response(&mut self) -> Result<()> {
+        loop {
+            match self.next_event().await? {
+                SessionEvent::TransferSetup(frame) => {
+                    if self.handle_transfer_response(&frame).await? {
+                        return Ok(());
+                    }
+                }
+                SessionEvent::BytesPayload { data, .. } => {
+                    let frame = SharingFrame::decode(data.as_slice())
+                        .map_err(|e| NearbyError::protocol(format!("invalid SharingFrame: {e}")))?;
+                    if self.handle_transfer_response(&frame).await? {
+                        return Ok(());
+                    }
+                }
+                SessionEvent::Disconnected => {
+                    return Err(NearbyError::protocol(
+                        "peer disconnected before transfer response",
+                    ));
+                }
+                SessionEvent::FileChunk(_) => {
+                    return Err(NearbyError::protocol(
+                        "unexpected file chunk before transfer response",
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn handle_transfer_response(&mut self, frame: &SharingFrame) -> Result<bool> {
+        if is_cancel_frame(frame) {
+            let _ = self.transport.send_disconnection().await;
+            self.state = OutboundState::Disconnected;
+            return Err(NearbyError::Canceled(CancellationReason::UserCanceled));
+        }
+        let v1 = frame
+            .v1
+            .as_ref()
+            .ok_or(NearbyError::RequiredFieldMissing("sharingNearbyFrame.v1"))?;
+        if v1.r#type == Some(sharing_v1_frame::FrameType::Response as i32) {
+            let status = v1
+                .connection_response
+                .as_ref()
+                .and_then(|r| r.status)
+                .and_then(|s| SharingResponseStatus::try_from(s).ok())
+                .unwrap_or(SharingResponseStatus::Unknown);
+            return match status {
+                SharingResponseStatus::Accept => Ok(true),
+                SharingResponseStatus::Reject | SharingResponseStatus::Unknown => {
+                    let _ = self.transport.send_disconnection().await;
+                    self.state = OutboundState::Disconnected;
+                    Err(NearbyError::Canceled(CancellationReason::UserRejected))
+                }
+                SharingResponseStatus::NotEnoughSpace => {
+                    let _ = self.transport.send_disconnection().await;
+                    self.state = OutboundState::Disconnected;
+                    Err(NearbyError::Canceled(CancellationReason::NotEnoughSpace))
+                }
+                SharingResponseStatus::TimedOut => {
+                    let _ = self.transport.send_disconnection().await;
+                    self.state = OutboundState::Disconnected;
+                    Err(NearbyError::Canceled(CancellationReason::TimedOut))
+                }
+                SharingResponseStatus::UnsupportedAttachmentType => {
+                    let _ = self.transport.send_disconnection().await;
+                    self.state = OutboundState::Disconnected;
+                    Err(NearbyError::Canceled(CancellationReason::UnsupportedType))
+                }
+            };
+        }
+        if is_ignorable_outbound_setup_frame(
+            v1,
+            &[
+                sharing_v1_frame::FrameType::PairedKeyEncryption,
+                sharing_v1_frame::FrameType::PairedKeyResult,
+                sharing_v1_frame::FrameType::ProgressUpdate,
+            ],
+        ) {
+            return Ok(false);
+        }
+        Err(NearbyError::RequiredFieldMissing(
+            "sharingNearbyFrame.v1.type==response",
+        ))
+    }
+
     fn ensure_receiver_auth_complete(&self) -> Result<()> {
         if self.receiver_auth_policy.requires_auth() && !self.receiver_auth_verified {
             return Err(NearbyError::protocol("Receiver authentication incomplete"));

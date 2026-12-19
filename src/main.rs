@@ -1,9 +1,11 @@
 //! QuickDrop for Windows — async coordinator.
 //!
 //! Ties together mDNS discovery, the TCP listener, encrypted Quick Share
-//! session handshakes, clipboard watching, and toast notifications.
+//! session handshakes, QR pairing, mirrored notification delivery, and
+//! trust-gated two-way clipboard sync.
 
 mod clipboard;
+mod clipboard_sync;
 mod crypto;
 mod endpoint_info;
 mod error;
@@ -21,13 +23,56 @@ mod storage;
 mod trust;
 mod ukey2;
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tracing_subscriber::EnvFilter;
+
+use crate::model::PairingUseCase;
+use crate::pairing::PairingMode;
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<PairingMode>> {
+    let mut iter = args.into_iter().peekable();
+    let mut pairing_mode = PairingMode::Disabled;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: quickdrop-win [--pair [notification_sync|clipboard_sync]]\n\n\
+                     Options:\n\
+                       --pair [use_case]  Approve incoming QR pairing setup requests and\n\
+                                          print a scannable terminal QR code.\n\
+                       -h, --help         Show this help text."
+                );
+                return Ok(None);
+            }
+            "--pair" => {
+                let next_use_case = iter.peek().and_then(|s| PairingUseCase::from_raw(s));
+                if let Some(use_case) = next_use_case {
+                    let _ = iter.next();
+                    pairing_mode = PairingMode::Only(use_case);
+                } else {
+                    pairing_mode = PairingMode::Any;
+                }
+            }
+            other if other.starts_with("--pair=") => {
+                let raw = &other["--pair=".len()..];
+                let Some(use_case) = PairingUseCase::from_raw(raw) else {
+                    bail!(
+                        "invalid --pair value {raw:?} (expected `notification_sync` or `clipboard_sync`)"
+                    );
+                };
+                pairing_mode = PairingMode::Only(use_case);
+            }
+            other => bail!("unknown argument {other:?} (run with --help for usage)"),
+        }
+    }
+
+    Ok(Some(pairing_mode))
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -37,6 +82,10 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| EnvFilter::new("quickdrop_win=debug,info")),
         )
         .init();
+
+    let Some(pairing_mode) = parse_cli_args(std::env::args().skip(1))? else {
+        return Ok(());
+    };
 
     let data_dir = storage::app_data_dir();
     let identity = Arc::new(identity::IdentityManager::load_or_create(
@@ -50,9 +99,26 @@ async fn main() -> Result<()> {
     let local_endpoint_info =
         endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
     tracing::info!(
-        "loaded device identity {} (hostname={hostname:?})",
-        identity.key_id_hex()
+        "loaded device identity {} (hostname={hostname:?}, trusted_devices={})",
+        identity.key_id_hex(),
+        trust_store.trusted_certificates().len()
     );
+    match pairing_mode {
+        PairingMode::Disabled => {
+            tracing::info!("pairing mode disabled (run with `--pair` to approve new devices)");
+        }
+        PairingMode::Any => {
+            tracing::info!(
+                "pairing mode active (any use case) — initiate pairing from Android/Mac to display a QR code"
+            );
+        }
+        PairingMode::Only(use_case) => {
+            tracing::info!(
+                "pairing mode active ({}) — initiate pairing from Android/Mac to display a QR code",
+                use_case.raw_value()
+            );
+        }
+    }
 
     // Bind the TCP listener on an ephemeral port; the actual port is
     // advertised over mDNS once known.
@@ -62,6 +128,14 @@ async fn main() -> Result<()> {
 
     let peers: Arc<RwLock<mdns::PeerRegistry>> = Arc::new(RwLock::new(mdns::PeerRegistry::new()));
     let clipboard_manager = clipboard::ClipboardManager::new();
+    let notification_dedup = Arc::new(Mutex::new(notify::NotificationDeduplicator::new()));
+    let clipboard_sync = clipboard_sync::ClipboardSyncCoordinator::new(
+        peers.clone(),
+        trust_store.clone(),
+        identity.clone(),
+        endpoint_id,
+        hostname.clone(),
+    );
 
     let (peer_tx, mut peer_rx) = mpsc::channel(32);
     let (clipboard_tx, mut clipboard_rx) = mpsc::channel::<String>(32);
@@ -116,20 +190,10 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Broadcast local clipboard changes to every discovered peer.
-    let peers_reader = peers.clone();
+    // Forward local clipboard changes to eligible trusted clipboard-sync peers.
     tokio::spawn(async move {
         while let Some(text) = clipboard_rx.recv().await {
-            let targets: Vec<SocketAddr> = peers_reader.read().await.addresses();
-            if targets.is_empty() {
-                tracing::debug!("clipboard changed but no peers are known yet");
-                continue;
-            }
-            for addr in targets {
-                if let Err(e) = protocol::send_clipboard_text(addr, &text).await {
-                    tracing::warn!("failed to push clipboard to {addr}: {e:#}");
-                }
-            }
+            clipboard_sync.on_local_clipboard_change(text).await;
         }
     });
 
@@ -143,20 +207,61 @@ async fn main() -> Result<()> {
                 let clipboard_manager = clipboard_manager.clone();
                 let identity = identity.clone();
                 let trust_store = trust_store.clone();
+                let notification_dedup = notification_dedup.clone();
                 tokio::spawn(async move {
-                    match protocol::handle_connection(stream, identity, trust_store).await {
-                        Ok(Some(protocol::IncomingEvent::ClipboardText(text))) => {
-                            // Safety precaution: log first, act once decoding is verified.
-                            tracing::info!("incoming clipboard text: {text:?}");
+                    match protocol::handle_connection(stream, identity, trust_store, pairing_mode).await {
+                        Ok(Some(protocol::IncomingEvent::ClipboardText { text, sender_name })) => {
+                            tracing::info!(
+                                "incoming clipboard text from {sender_name} ({} bytes)",
+                                text.len()
+                            );
                             if let Err(e) = clipboard_manager.apply_remote_text(&text) {
                                 tracing::warn!("failed to apply remote clipboard text: {e:#}");
+                            } else {
+                                notify::try_show_clipboard_notification(&text, Some(&sender_name));
                             }
                         }
-                        Ok(Some(protocol::IncomingEvent::Notification { app_name, title, body })) => {
-                            tracing::info!(
-                                "incoming notification from {app_name}: {title} — {body}"
+                        Ok(Some(protocol::IncomingEvent::Notification { metadata, sender_name })) => {
+                            let formatted =
+                                notify::format_mirrored_notification(&metadata, Some(&sender_name));
+                            let should_show = notification_dedup
+                                .lock()
+                                .map(|mut dedup| dedup.should_present(&formatted))
+                                .unwrap_or(true);
+                            if should_show {
+                                tracing::info!(
+                                    "incoming notification ({}): {} — {}",
+                                    formatted.identifier,
+                                    formatted.subtitle,
+                                    formatted.title
+                                );
+                                notify::try_show_phone_notification(&formatted);
+                            } else {
+                                tracing::debug!(
+                                    "suppressed duplicate notification ({})",
+                                    formatted.identifier
+                                );
+                            }
+                        }
+                        Ok(Some(protocol::IncomingEvent::PairingQrReady { device_name, use_case, uri })) => {
+                            println!(
+                                "\n=== QuickDrop Pairing Request ===\nDevice:   {device_name}\nUse case: {}\nScan this QR code on your device (valid for 5 minutes):\n",
+                                use_case.raw_value()
                             );
-                            notify::try_show_phone_notification(&app_name, &title, &body);
+                            if let Some(qr) = pairing::render_terminal_qr(&uri) {
+                                print!("{qr}");
+                            }
+                            println!("\nURI: {uri}\n=================================\n");
+                        }
+                        Ok(Some(protocol::IncomingEvent::PairingConfirmed { device_name, fingerprint, use_case })) => {
+                            tracing::info!(
+                                "paired with {device_name} (fingerprint={fingerprint}) for {}",
+                                use_case.raw_value()
+                            );
+                            println!(
+                                "\n[Paired] {device_name} ({fingerprint}) granted {}\n",
+                                use_case.raw_value()
+                            );
                         }
                         Ok(Some(protocol::IncomingEvent::FileTransfer { filename, size })) => {
                             tracing::info!("incoming file: {filename} ({size} bytes)");
@@ -176,4 +281,32 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_parse_pairing_modes() {
+        assert_eq!(
+            parse_cli_args(Vec::<String>::new()).unwrap(),
+            Some(PairingMode::Disabled)
+        );
+        assert_eq!(
+            parse_cli_args(["--pair".to_string()]).unwrap(),
+            Some(PairingMode::Any)
+        );
+        assert_eq!(
+            parse_cli_args(["--pair".to_string(), "clipboard_sync".to_string()]).unwrap(),
+            Some(PairingMode::Only(PairingUseCase::ClipboardSync))
+        );
+        assert_eq!(
+            parse_cli_args(["--pair=notification_sync".to_string()]).unwrap(),
+            Some(PairingMode::Only(PairingUseCase::NotificationSync))
+        );
+        assert_eq!(parse_cli_args(["--help".to_string()]).unwrap(), None);
+        assert!(parse_cli_args(["--pair=bogus".to_string()]).is_err());
+        assert!(parse_cli_args(["--unknown".to_string()]).is_err());
+    }
 }

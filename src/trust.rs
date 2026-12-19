@@ -118,6 +118,15 @@ impl TrustStore {
             .map(|cert| cert.certificate_data.clone())
     }
 
+    pub fn find_trusted_key_hex(&self, secret_id_hex: &str) -> Option<Vec<u8>> {
+        let normalized = normalize_hex(secret_id_hex)?;
+        self.certificates
+            .read()
+            .unwrap()
+            .get(&normalized)
+            .map(|cert| cert.certificate_data.clone())
+    }
+
     pub fn trusted_certificate(&self, secret_id_hex: &str) -> Option<TrustedCertificate> {
         let normalized = normalize_hex(secret_id_hex)?;
         self.certificates.read().unwrap().get(&normalized).cloned()
@@ -220,7 +229,7 @@ impl TrustStore {
         if pending.use_case != use_case {
             return false;
         }
-        pending.pin_hash == pin_hash
+        constant_time_eq(&pending.pin_hash, pin_hash)
     }
 
     pub fn clear_pending_pairing_trust(&self, secret_id_hex: &str) {
@@ -281,6 +290,17 @@ pub fn encode_certificate(certificate: &PublicCertificate) -> Result<Vec<u8>> {
         .encode(&mut buf)
         .map_err(|e| NearbyError::protocol(format!("failed to encode certificate: {e}")))?;
     Ok(buf)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn normalize_hex(value: &str) -> Option<String> {
