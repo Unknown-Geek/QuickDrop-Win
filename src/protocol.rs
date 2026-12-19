@@ -1,8 +1,8 @@
-//! Adapter layer bridging [`crate::nearby_connection`] to the coordinator in
+//! Adapter layer bridging [`crate::connection`] to the coordinator in
 //! `main.rs`, handling:
 //!
 //! * Inbound & outbound `PairingMetadata` QR pairing exchanges
-//! * Inbound `MirroredNotificationMetadata` delivery (trust + grant enforced)
+//! * Inbound `MirroredNotificationMetadata` delivery (trust enforced, matching Swift)
 //! * Inbound & outbound `REMOTE_COPY` clipboard sync (trust + grant + toggle)
 //! * Inbound & outbound file, plain text, URL, and Wi-Fi credential transfers
 //!   with PIN-verified user consent and optional device trusting
@@ -18,15 +18,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::connection::{
+    InboundSession, OutboundSession, ReceiverAuthenticationPolicy, SessionEvent,
+};
 use crate::crypto::{hex_encode, public_key_id};
 use crate::endpoint_info::EndpointInfo;
 use crate::error::{CancellationReason, NearbyError};
 use crate::identity::IdentityManager;
 use crate::model::{
     FileMetadata, PairingUseCase, RemoteDeviceInfo, TransferMetadata, TransferType,
-};
-use crate::nearby_connection::{
-    InboundSession, OutboundSession, ReceiverAuthenticationPolicy, SessionEvent,
 };
 use crate::pairing::{self, PairingMode};
 use crate::proto::nearby_connections::{
@@ -75,6 +75,8 @@ pub struct ConsentPromptRequest {
 pub struct SessionConfig {
     pub pairing_mode: PairingMode,
     pub clipboard_sync_enabled: bool,
+    pub notification_sync_enabled: bool,
+    pub auto_accept_trusted: bool,
     pub save_dir: PathBuf,
     pub consent_tx: mpsc::UnboundedSender<ConsentPromptRequest>,
 }
@@ -164,7 +166,7 @@ pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
             &mut session,
             identity,
             trust_store,
-            config.pairing_mode,
+            config,
             device_info,
             &device_name,
             intro,
@@ -471,7 +473,7 @@ async fn obtain_consent<S: AsyncRead + AsyncWrite + Unpin>(
     device_name: &str,
     metadata: &TransferMetadata,
 ) -> ConsentDecision {
-    if session.is_authenticated() {
+    if session.is_authenticated() && config.auto_accept_trusted {
         tracing::info!("auto-accepting transfer from trusted device {device_name}");
         return ConsentDecision {
             accept: true,
@@ -554,11 +556,13 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut InboundSession<S>,
     identity: &IdentityManager,
     trust_store: &TrustStore,
-    pairing_mode: PairingMode,
+    config: &SessionConfig,
     device_info: Option<RemoteDeviceInfo>,
     device_name: &str,
     intro: IntroductionFrame,
 ) -> Result<Option<IncomingEvent>> {
+    let pairing_mode = config.pairing_mode;
+    let notification_sync_enabled = config.notification_sync_enabled;
     let mirrored = intro.mirrored_notification_metadata;
     let pairing_meta = intro.pairing_metadata;
     let is_pairing_setup = pairing_meta
@@ -704,6 +708,10 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     // Authenticated mirrored notification delivery.
+    // Matches `InboundNearbyConnection.swift:667`: Swift requires `isAuthenticated`
+    // and does NOT require a separate `NotificationSync` use-case grant on inbound
+    // mirrored notifications, so peers trusted via PIN-verified transfer or clipboard
+    // pairing still deliver notifications cleanly.
     let Some(metadata) = mirrored else {
         reject_and_close(session, SharingResponseStatus::Reject).await;
         return Ok(None);
@@ -715,14 +723,10 @@ async fn handle_control_transfer<S: AsyncRead + AsyncWrite + Unpin>(
         reject_and_close(session, SharingResponseStatus::Reject).await;
         return Ok(None);
     }
-
-    let peer_fp = peer_fingerprint_hex(session.peer_certificate());
-    if !trust_store.has_use_case_grant(PairingUseCase::NotificationSync, peer_fp.as_deref()) {
-        tracing::warn!(
-            "rejecting mirrored notification from {device_name}: device lacks notification_sync grant"
-        );
+    if !notification_sync_enabled {
+        tracing::info!("ignoring incoming notification from {device_name} (disabled)");
         reject_and_close(session, SharingResponseStatus::Reject).await;
-        return Err(NearbyError::NotificationSyncNotTrusted.into());
+        return Ok(None);
     }
 
     session
@@ -1074,8 +1078,28 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(pin)
 }
 
-/// Connects over TCP and sends plain text (non-`REMOTE_COPY`).
-#[allow(dead_code)] // Exposed for CLI/UI text send flows and tests.
+/// Connects over TCP and sends plain text (non-`REMOTE_COPY`), returning the session PIN.
+pub async fn send_text(
+    addr: SocketAddr,
+    local_endpoint_id: &[u8],
+    local_endpoint_info: &EndpointInfo,
+    identity: &IdentityManager,
+    trust_store: &TrustStore,
+    text: &str,
+) -> Result<String> {
+    let stream = TcpStream::connect(addr).await?;
+    send_text_stream(
+        stream,
+        local_endpoint_id,
+        local_endpoint_info,
+        identity,
+        trust_store,
+        text,
+    )
+    .await
+}
+
+/// Sends plain text (non-`REMOTE_COPY`) over `stream` and returns the session PIN.
 pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     local_endpoint_id: &[u8],
@@ -1083,7 +1107,7 @@ pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
     identity: &IdentityManager,
     trust_store: &TrustStore,
     text: &str,
-) -> Result<()> {
+) -> Result<String> {
     let mut outbound = OutboundSession::new(stream, ReceiverAuthenticationPolicy::None);
     outbound
         .connect(
@@ -1094,6 +1118,8 @@ pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
             None,
         )
         .await?;
+    let pin = outbound.pin_code().unwrap_or("?").to_string();
+    tracing::info!("connected to receiver for text transfer (PIN: {pin})");
     let payload_id: i64 = rand::random();
     let intro = SharingFrame {
         version: Some(sharing_frame::Version::V1 as i32),
@@ -1119,7 +1145,7 @@ pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .send_bytes_payload(payload_id, text.as_bytes())
         .await?;
     let _ = outbound.send_disconnection().await;
-    Ok(())
+    Ok(pin)
 }
 
 /// Connects over TCP and sends `text` as an authenticated `REMOTE_COPY`
@@ -1294,6 +1320,8 @@ mod tests {
             SessionConfig {
                 pairing_mode,
                 clipboard_sync_enabled,
+                notification_sync_enabled: true,
+                auto_accept_trusted: true,
                 save_dir,
                 consent_tx,
             },
@@ -1429,12 +1457,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mirrored_notification_enforces_trust_and_grant() {
+    async fn mirrored_notification_enforces_trust_and_toggle_without_requiring_grant() {
         let phone_id = IdentityManager::ephemeral();
         let pc_id = IdentityManager::ephemeral();
         let phone_cert = phone_id.public_certificate().unwrap();
         let pc_trust = TrustStore::in_memory();
         let (cfg, _rx) = test_config(PairingMode::Disabled, true, std::env::temp_dir());
+        let mut cfg_disabled = cfg.clone();
+        cfg_disabled.notification_sync_enabled = false;
         let meta = MirroredNotificationMetadata {
             version: Some(1),
             notification_key: Some("notif-1".into()),
@@ -1445,6 +1475,7 @@ mod tests {
             posted_at_epoch_ms: Some(100),
         };
 
+        // 1. Untrusted sender -> rejected with NotificationSyncNotTrusted.
         let (c1, s1) = tokio::io::duplex(64 * 1024);
         let meta_1 = meta.clone();
         let phone_task_1 = tokio::spawn({
@@ -1476,11 +1507,8 @@ mod tests {
             .is_some_and(|e| matches!(e, NearbyError::NotificationSyncNotTrusted)));
         phone_task_1.await.unwrap();
 
-        pc_trust.add_trusted(
-            &phone_cert,
-            &device("Pixel", DeviceType::Phone),
-            &[PairingUseCase::ClipboardSync],
-        );
+        // 2. Trusted sender with empty grants (e.g. PIN-verified transfer) -> accepted, matching Swift.
+        pc_trust.add_trusted(&phone_cert, &device("Pixel", DeviceType::Phone), &[]);
         let (c2, s2) = tokio::io::duplex(64 * 1024);
         let meta_2 = meta.clone();
         let phone_task_2 = tokio::spawn({
@@ -1501,18 +1529,27 @@ mod tests {
                     .send_transfer_setup_frame(&build_notification_intro(meta_2))
                     .await
                     .unwrap();
-                assert!(outbound.wait_for_transfer_response().await.is_err());
+                outbound.wait_for_transfer_response().await.unwrap();
             }
         });
-        let err = handle_session(s2, &pc_id, &pc_trust, &cfg)
+        match handle_session(s2, &pc_id, &pc_trust, &cfg)
             .await
-            .unwrap_err();
-        assert!(err
-            .downcast_ref::<NearbyError>()
-            .is_some_and(|e| matches!(e, NearbyError::NotificationSyncNotTrusted)));
+            .unwrap()
+            .unwrap()
+        {
+            IncomingEvent::Notification {
+                metadata,
+                sender_name,
+            } => {
+                assert_eq!(sender_name, "Pixel");
+                assert_eq!(metadata.title.as_deref(), Some("Alice"));
+                assert_eq!(metadata.body.as_deref(), Some("Ping"));
+            }
+            other => panic!("expected Notification, got {other:?}"),
+        }
         phone_task_2.await.unwrap();
 
-        pc_trust.grant_use_case(PairingUseCase::NotificationSync, &phone_id.key_id_hex());
+        // 3. Trusted sender with notification_sync_enabled=false -> rejected cleanly.
         let (c3, s3) = tokio::io::duplex(64 * 1024);
         let meta_3 = meta.clone();
         let phone_task_3 = tokio::spawn(async move {
@@ -1531,24 +1568,63 @@ mod tests {
                 .send_transfer_setup_frame(&build_notification_intro(meta_3))
                 .await
                 .unwrap();
-            outbound.wait_for_transfer_response().await.unwrap();
+            assert!(outbound.wait_for_transfer_response().await.is_err());
         });
-        match handle_session(s3, &pc_id, &pc_trust, &cfg)
+        assert!(handle_session(s3, &pc_id, &pc_trust, &cfg_disabled)
+            .await
+            .unwrap()
+            .is_none());
+        phone_task_3.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_accept_trusted_false_prompts_even_for_trusted_peer() {
+        let phone_id = IdentityManager::ephemeral();
+        let pc_id = IdentityManager::ephemeral();
+        let pc_trust = TrustStore::in_memory();
+        pc_trust.add_trusted(
+            &phone_id.public_certificate().unwrap(),
+            &device("Pixel", DeviceType::Phone),
+            &[],
+        );
+        let (mut cfg, mut consent_rx) =
+            test_config(PairingMode::Disabled, true, std::env::temp_dir());
+        cfg.auto_accept_trusted = false;
+
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let sender = tokio::spawn(async move {
+            send_text_stream(
+                c,
+                b"AT01",
+                &endpoint("Pixel", DeviceType::Phone),
+                &phone_id,
+                &TrustStore::in_memory(),
+                "needs manual ok",
+            )
+            .await
+            .unwrap()
+        });
+        let approver = tokio::spawn(async move {
+            let req = consent_rx.recv().await.expect("expected consent prompt");
+            assert_eq!(req.device_name, "Pixel");
+            req.response_tx
+                .send(ConsentDecision {
+                    accept: true,
+                    trust_device: false,
+                })
+                .unwrap();
+        });
+
+        match handle_session(s, &pc_id, &pc_trust, &cfg)
             .await
             .unwrap()
             .unwrap()
         {
-            IncomingEvent::Notification {
-                metadata,
-                sender_name,
-            } => {
-                assert_eq!(sender_name, "Pixel");
-                assert_eq!(metadata.title.as_deref(), Some("Alice"));
-                assert_eq!(metadata.body.as_deref(), Some("Ping"));
-            }
-            other => panic!("expected Notification, got {other:?}"),
+            IncomingEvent::ClipboardText { text, .. } => assert_eq!(text, "needs manual ok"),
+            other => panic!("expected ClipboardText, got {other:?}"),
         }
-        phone_task_3.await.unwrap();
+        approver.await.unwrap();
+        sender.await.unwrap();
     }
 
     #[tokio::test]

@@ -91,8 +91,15 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Returns the temporary `.part` path paired with a final destination path.
+pub fn part_path_for(dest: &Path) -> PathBuf {
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    dest.with_file_name(format!("{file_name}.part"))
+}
+
 /// Computes a collision-free destination path inside `save_dir`, matching
-/// Swift's `"name (1).ext"` numbering convention.
+/// Swift's `"name (1).ext"` numbering convention and avoiding collisions with
+/// any in-flight `.part` file.
 pub fn unique_destination_path(
     save_dir: &Path,
     raw_name: &str,
@@ -100,7 +107,7 @@ pub fn unique_destination_path(
 ) -> PathBuf {
     let safe = sanitize_filename(raw_name);
     let initial = save_dir.join(&safe);
-    if !initial.exists() && used.insert(initial.clone()) {
+    if !initial.exists() && !part_path_for(&initial).exists() && used.insert(initial.clone()) {
         return initial;
     }
 
@@ -120,7 +127,10 @@ pub fn unique_destination_path(
             format!("{stem} ({counter}).{ext}")
         };
         let candidate = save_dir.join(candidate_name);
-        if !candidate.exists() && used.insert(candidate.clone()) {
+        if !candidate.exists()
+            && !part_path_for(&candidate).exists()
+            && used.insert(candidate.clone())
+        {
             return candidate;
         }
         counter += 1;
@@ -226,6 +236,7 @@ pub struct IncomingFileWriter {
 struct PendingFile {
     meta: FileMetadata,
     dest: PathBuf,
+    part_dest: PathBuf,
     file: Option<File>,
     bytes_written: i64,
 }
@@ -244,12 +255,14 @@ impl IncomingFileWriter {
                 return Err(NearbyError::protocol("negative file size in introduction"));
             }
             let dest = unique_destination_path(save_dir, &meta.name, &mut used);
+            let part_dest = part_path_for(&dest);
             total_bytes = total_bytes.saturating_add(meta.size as u64);
             pending.insert(
                 payload_id,
                 PendingFile {
                     meta,
                     dest,
+                    part_dest,
                     file: None,
                     bytes_written: 0,
                 },
@@ -264,11 +277,14 @@ impl IncomingFileWriter {
         })
     }
 
-    /// Creates empty placeholder files once the user accepts the transfer.
+    /// Creates empty `.part` temp files once the user accepts the transfer.
     pub fn create_files(&mut self) -> Result<()> {
         for entry in self.pending.values_mut() {
-            let file = File::create(&entry.dest).map_err(|e| {
-                NearbyError::InputOutput(format!("failed to create {}: {e}", entry.dest.display()))
+            let file = File::create(&entry.part_dest).map_err(|e| {
+                NearbyError::InputOutput(format!(
+                    "failed to create {}: {e}",
+                    entry.part_dest.display()
+                ))
             })?;
             entry.file = Some(file);
         }
@@ -338,12 +354,9 @@ impl IncomingFileWriter {
                     entry.bytes_written, entry.meta.size
                 )));
             }
-            if let Some(mut file) = entry.file.take() {
-                file.flush()
-                    .map_err(|e| NearbyError::InputOutput(format!("file flush failed: {e}")))?;
-            }
             let finished = self.pending.remove(&id).unwrap();
-            self.saved_files.push(finished.dest);
+            let final_path = commit_part_file(finished)?;
+            self.saved_files.push(final_path);
         }
 
         Ok(self.pending.is_empty())
@@ -368,18 +381,17 @@ impl IncomingFileWriter {
             .ok_or_else(|| NearbyError::protocol("file handle not initialized"))?;
         file.write_all(data)
             .map_err(|e| NearbyError::InputOutput(format!("file write failed: {e}")))?;
-        file.flush()
-            .map_err(|e| NearbyError::InputOutput(format!("file flush failed: {e}")))?;
         entry.bytes_written = data.len() as i64;
         self.bytes_transferred = self.bytes_transferred.saturating_add(data.len() as u64);
-        entry.file = None;
         let finished = self.pending.remove(&id).unwrap();
-        self.saved_files.push(finished.dest);
+        let final_path = commit_part_file(finished)?;
+        self.saved_files.push(final_path);
         Ok(Some(self.pending.is_empty()))
     }
 
-    /// Recovers completed files whose byte counts match their advertised size
-    /// and deletes any partially received files.
+    /// Recovers completed `.part` files whose byte counts match their
+    /// advertised size (renaming atomically) and deletes any incomplete `.part`
+    /// files.
     pub fn finalize_on_disconnect(&mut self) -> bool {
         let completed_ids: Vec<i64> = self
             .pending
@@ -389,11 +401,11 @@ impl IncomingFileWriter {
             .collect();
 
         for id in completed_ids {
-            if let Some(mut entry) = self.pending.remove(&id) {
-                if let Some(mut file) = entry.file.take() {
-                    let _ = file.flush();
+            if let Some(entry) = self.pending.remove(&id) {
+                match commit_part_file(entry) {
+                    Ok(final_path) => self.saved_files.push(final_path),
+                    Err(e) => tracing::warn!("failed to finalize completed file: {e}"),
                 }
-                self.saved_files.push(entry.dest);
             }
         }
 
@@ -402,11 +414,30 @@ impl IncomingFileWriter {
         for mut entry in incomplete {
             let created = entry.file.take().is_some();
             if created {
-                let _ = fs::remove_file(&entry.dest);
+                let _ = fs::remove_file(&entry.part_dest);
             }
         }
         !had_incomplete && !self.saved_files.is_empty()
     }
+}
+
+/// Flushes, closes, and atomically renames a completed `.part` file into its
+/// final destination path.
+fn commit_part_file(mut entry: PendingFile) -> Result<PathBuf> {
+    if let Some(mut file) = entry.file.take() {
+        file.flush()
+            .map_err(|e| NearbyError::InputOutput(format!("file flush failed: {e}")))?;
+        let _ = file.sync_all();
+    }
+    fs::rename(&entry.part_dest, &entry.dest).map_err(|e| {
+        let _ = fs::remove_file(&entry.part_dest);
+        NearbyError::InputOutput(format!(
+            "failed to rename {} to {}: {e}",
+            entry.part_dest.display(),
+            entry.dest.display()
+        ))
+    })?;
+    Ok(entry.dest)
 }
 
 #[cfg(test)]
@@ -500,14 +531,63 @@ mod tests {
         };
 
         assert!(!writer.write_file_chunk(&chunk(1, 0, 0, b"he")).unwrap());
+        // While in progress, only the `.part` file exists on disk.
+        assert!(dir.join("a.bin.part").exists());
+        assert!(!dir.join("a.bin").exists());
         assert!(!writer.write_file_chunk(&chunk(1, 2, 0, b"llo")).unwrap());
         // Simulate abrupt disconnect after all bytes of file 1 arrived, while
         // file 2 is incomplete.
         assert!(!writer.write_file_chunk(&chunk(2, 0, 0, b"123")).unwrap());
+        assert!(dir.join("partial.bin.part").exists());
         assert!(!writer.finalize_on_disconnect());
         assert_eq!(writer.saved_files.len(), 1);
         assert_eq!(fs::read(&writer.saved_files[0]).unwrap(), b"hello");
+        assert!(!dir.join("a.bin.part").exists());
+        assert!(!dir.join("partial.bin.part").exists());
         assert!(!dir.join("partial.bin").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_file_writer_atomically_renames_part_on_eof() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-part-rename-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut writer = IncomingFileWriter::prepare(
+            &dir,
+            vec![(
+                7,
+                FileMetadata {
+                    name: "doc.txt".into(),
+                    size: 4,
+                    mime_type: "text/plain".into(),
+                },
+            )],
+        )
+        .unwrap();
+        writer.create_files().unwrap();
+        assert!(dir.join("doc.txt.part").exists());
+        assert!(!dir.join("doc.txt").exists());
+
+        let frame = PayloadTransferFrame {
+            packet_type: Some(PacketType::Data as i32),
+            payload_header: Some(PayloadHeader {
+                id: Some(7),
+                r#type: Some(PayloadType::File as i32),
+                total_size: Some(4),
+                ..Default::default()
+            }),
+            payload_chunk: Some(PayloadChunk {
+                offset: Some(0),
+                flags: Some(ChunkFlags::LastChunk as i32),
+                body: Some(b"done".to_vec()),
+                index: None,
+            }),
+            control_message: None,
+        };
+        assert!(writer.write_file_chunk(&frame).unwrap());
+        assert!(!dir.join("doc.txt.part").exists());
+        assert_eq!(fs::read(dir.join("doc.txt")).unwrap(), b"done");
         let _ = fs::remove_dir_all(&dir);
     }
 

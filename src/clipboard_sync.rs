@@ -40,15 +40,16 @@ pub struct ClipboardSyncTarget {
 
 /// Selects eligible trusted outbound clipboard sync targets.
 ///
-/// Unlike macOS `ClipboardSyncCoordinator.swift:231`, `DeviceType::Computer`
-/// is permitted here so Windows ↔ Mac clipboard sync works out of the box when
-/// clipboard sync is enabled (echo prevention stops ping-pong loops).
+/// When `include_computers` is `true` (default in `settings.json`),
+/// `DeviceType::Computer` peers are included for Windows ↔ macOS clipboard
+/// sync; when `false`, `DeviceType::Computer` is excluded to match macOS
+/// `ClipboardSyncCoordinator.swift:231`.
 pub fn select_clipboard_targets(
     peers: &PeerRegistry,
     trust_store: &TrustStore,
+    include_computers: bool,
 ) -> Vec<ClipboardSyncTarget> {
-    let mut seen_fingerprints = HashSet::new();
-    let mut targets = Vec::new();
+    let mut candidates: Vec<ClipboardSyncTarget> = Vec::new();
 
     for peer in peers.values() {
         if peer.endpoint_id.is_empty() {
@@ -66,10 +67,10 @@ pub fn select_clipboard_targets(
         if !peer.info.supports_clipboard_receive {
             continue;
         }
-        if !seen_fingerprints.insert(fingerprint.to_string()) {
+        if !include_computers && peer.info.device_type == DeviceType::Computer {
             continue;
         }
-        targets.push(ClipboardSyncTarget {
+        candidates.push(ClipboardSyncTarget {
             endpoint_id: peer.endpoint_id.clone(),
             display_name: peer.info.display_name().to_string(),
             addr: peer.addr,
@@ -77,8 +78,17 @@ pub fn select_clipboard_targets(
         });
     }
 
-    targets.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-    targets
+    // Sort before deduplicating so repeated fingerprints deterministically pick
+    // the first entry by display name (and endpoint ID as tie-breaker).
+    candidates.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+    });
+
+    let mut seen_fingerprints = HashSet::new();
+    candidates.retain(|target| seen_fingerprints.insert(target.fingerprint.clone()));
+    candidates
 }
 
 #[derive(Default)]
@@ -92,6 +102,7 @@ struct SyncQueueState {
 #[derive(Clone)]
 pub struct ClipboardSyncCoordinator {
     enabled: Arc<AtomicBool>,
+    include_computers: Arc<AtomicBool>,
     state: Arc<Mutex<SyncQueueState>>,
     peers: Arc<RwLock<PeerRegistry>>,
     trust_store: Arc<TrustStore>,
@@ -103,6 +114,7 @@ pub struct ClipboardSyncCoordinator {
 impl ClipboardSyncCoordinator {
     pub fn new(
         enabled: Arc<AtomicBool>,
+        include_computers: Arc<AtomicBool>,
         peers: Arc<RwLock<PeerRegistry>>,
         trust_store: Arc<TrustStore>,
         identity: Arc<IdentityManager>,
@@ -111,6 +123,7 @@ impl ClipboardSyncCoordinator {
     ) -> Self {
         Self {
             enabled,
+            include_computers,
             state: Arc::new(Mutex::new(SyncQueueState::default())),
             peers,
             trust_store,
@@ -130,9 +143,10 @@ impl ClipboardSyncCoordinator {
         if !self.is_enabled() || text.is_empty() {
             return;
         }
+        let include_computers = self.include_computers.load(Ordering::Relaxed);
         let targets = {
             let peers = self.peers.read().await;
-            select_clipboard_targets(&peers, &self.trust_store)
+            select_clipboard_targets(&peers, &self.trust_store, include_computers)
         };
         if targets.is_empty() {
             tracing::debug!("clipboard changed but no trusted clipboard-sync targets are nearby");
@@ -218,9 +232,10 @@ impl ClipboardSyncCoordinator {
             return;
         };
 
+        let include_computers = self.include_computers.load(Ordering::Relaxed);
         let refreshed_target = {
             let peers = self.peers.read().await;
-            select_clipboard_targets(&peers, &self.trust_store)
+            select_clipboard_targets(&peers, &self.trust_store, include_computers)
                 .into_iter()
                 .find(|t| t.fingerprint == fingerprint)
         };
@@ -323,7 +338,7 @@ mod tests {
             true,
             4,
         ));
-        // Desktop computer -> excluded per ClipboardSyncCoordinator.swift:231.
+        // Desktop computer -> controlled by `include_computers` (macOS QuickDrop skips computers).
         peers.upsert(peer_with(
             "MC01",
             "MacBook",
@@ -358,13 +373,20 @@ mod tests {
             7,
         ));
 
-        let targets = select_clipboard_targets(&peers, &trust);
-        assert_eq!(targets.len(), 2);
-        let fps: Vec<&str> = targets.iter().map(|t| t.fingerprint.as_str()).collect();
+        let with_computers = select_clipboard_targets(&peers, &trust, true);
+        assert_eq!(with_computers.len(), 2);
+        let fps: Vec<&str> = with_computers
+            .iter()
+            .map(|t| t.fingerprint.as_str())
+            .collect();
         assert!(fps.contains(&phone_fp.as_str()));
         assert!(fps.contains(&mac_fp.as_str()));
-        assert_eq!(targets[0].display_name, "A-Pixel");
-        assert_eq!(targets[1].display_name, "MacBook");
+        assert_eq!(with_computers[0].display_name, "A-Pixel");
+        assert_eq!(with_computers[1].display_name, "MacBook");
+
+        let without_computers = select_clipboard_targets(&peers, &trust, false);
+        assert_eq!(without_computers.len(), 1);
+        assert_eq!(without_computers[0].fingerprint, phone_fp);
     }
 
     #[test]

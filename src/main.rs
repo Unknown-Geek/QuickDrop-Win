@@ -7,6 +7,7 @@
 
 mod clipboard;
 mod clipboard_sync;
+mod connection;
 mod crypto;
 mod endpoint_info;
 mod error;
@@ -14,12 +15,12 @@ mod frame;
 mod identity;
 mod mdns;
 mod model;
-mod nearby_connection;
 mod notify;
 mod pairing;
 mod proto;
 mod protocol;
 mod secure_message;
+mod settings;
 mod storage;
 mod transfer;
 mod tray;
@@ -47,6 +48,7 @@ use crate::tray::{TrayCommand, TrayConsentInfo, TrayController, TrayState};
 struct CliOptions {
     pairing_mode: PairingMode,
     send_file: Option<PathBuf>,
+    send_text: Option<String>,
     target: Option<String>,
     no_tray: bool,
 }
@@ -56,6 +58,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
     let mut opts = CliOptions {
         pairing_mode: PairingMode::Disabled,
         send_file: None,
+        send_text: None,
         target: None,
         no_tray: false,
     };
@@ -68,7 +71,8 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                      Options:\n\
                        --pair [notification_sync|clipboard_sync]  Approve incoming QR pairing setup requests\n\
                        --send <path>                              Send a file to a discovered peer and exit\n\
-                       --to <name_or_id>                          Target peer name or endpoint ID for --send\n\
+                       --send-text <text>                         Send plain text to a discovered peer and exit\n\
+                       --to <name_or_id>                          Target peer name or endpoint ID for --send/--send-text\n\
                        --no-tray                                  Run headless in terminal (stdin consent prompts)\n\
                        -h, --help                                 Show this help text."
                 );
@@ -98,6 +102,12 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
                 };
                 opts.send_file = Some(PathBuf::from(path));
             }
+            "--send-text" => {
+                let Some(text) = iter.next() else {
+                    bail!("--send-text requires a text string");
+                };
+                opts.send_text = Some(text);
+            }
             "--to" => {
                 let Some(target) = iter.next() else {
                     bail!("--to requires a peer name or endpoint ID");
@@ -109,6 +119,10 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOp
             }
             other => bail!("unknown argument {other:?} (run with --help for usage)"),
         }
+    }
+
+    if opts.send_file.is_some() && opts.send_text.is_some() {
+        bail!("--send and --send-text cannot be used together");
     }
 
     Ok(Some(opts))
@@ -145,9 +159,9 @@ fn spawn_cli_consent_prompt(req: ConsentPromptRequest) {
             req.device_name, req.pin_code, req.description
         );
         if req.allows_trust {
-            print!("Choose [a] Accept once, [t] Accept & trust device, [d] Decline: ");
+            print!("Choose [a]ccept / [t]rust & accept / [d]ecline: ");
         } else {
-            print!("Choose [a] Accept, [d] Decline: ");
+            print!("Choose [a]ccept / [d]ecline: ");
         }
         let _ = io::stdout().flush();
 
@@ -177,17 +191,28 @@ fn spawn_cli_consent_prompt(req: ConsentPromptRequest) {
     });
 }
 
+enum SendRequest {
+    File(PathBuf),
+    Text(String),
+}
+
 async fn run_send_cli(
-    file_path: PathBuf,
+    request: SendRequest,
     target_filter: Option<String>,
     endpoint_id: [u8; 4],
     hostname: String,
     identity: Arc<identity::IdentityManager>,
     trust_store: Arc<trust::TrustStore>,
 ) -> Result<()> {
-    if !file_path.is_file() {
-        bail!("file does not exist: {}", file_path.display());
-    }
+    let summary = match &request {
+        SendRequest::File(file_path) => {
+            if !file_path.is_file() {
+                bail!("file does not exist: {}", file_path.display());
+            }
+            file_path.display().to_string()
+        }
+        SendRequest::Text(text) => format!("text ({} bytes)", text.len()),
+    };
 
     let listener = TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
@@ -204,10 +229,7 @@ async fn run_send_cli(
     };
     let _mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
 
-    println!(
-        "Scanning for Quick Share peers to send {}...",
-        file_path.display()
-    );
+    println!("Scanning for Quick Share peers to send {summary}...");
     let mut registry = mdns::PeerRegistry::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
@@ -282,41 +304,76 @@ async fn run_send_cli(
     };
 
     println!(
-        "Sending {} to {} ({})...",
-        file_path.display(),
+        "Sending {summary} to {} ({})...",
         selected.info.display_name(),
         selected.addr
     );
-    let pin = protocol::send_files(
-        selected.addr,
-        &endpoint_id,
-        &local_endpoint_info,
-        &identity,
-        &trust_store,
-        &[file_path],
-    )
-    .await?;
+    let pin = match request {
+        SendRequest::File(file_path) => {
+            protocol::send_files(
+                selected.addr,
+                &endpoint_id,
+                &local_endpoint_info,
+                &identity,
+                &trust_store,
+                &[file_path],
+            )
+            .await?
+        }
+        SendRequest::Text(text) => {
+            protocol::send_text(
+                selected.addr,
+                &endpoint_id,
+                &local_endpoint_info,
+                &identity,
+                &trust_store,
+                &text,
+            )
+            .await?
+        }
+    };
     println!("Transfer complete! (Session PIN was {pin})");
     Ok(())
 }
 
-async fn run_daemon(
-    opts: CliOptions,
+struct DaemonContext {
+    settings: settings::Settings,
+    settings_path: PathBuf,
     identity: Arc<identity::IdentityManager>,
     trust_store: Arc<trust::TrustStore>,
     endpoint_id: [u8; 4],
     hostname: String,
+}
+
+async fn run_daemon(
+    opts: CliOptions,
+    ctx: DaemonContext,
     tray: Option<TrayController>,
     mut tray_cmd_rx: Option<mpsc::UnboundedReceiver<TrayCommand>>,
 ) -> Result<()> {
+    let DaemonContext {
+        settings,
+        settings_path,
+        identity,
+        trust_store,
+        endpoint_id,
+        hostname,
+    } = ctx;
     let local_endpoint_info =
         endpoint_info::EndpointInfo::new(&hostname, model::DeviceType::Computer);
-    let save_dir = transfer::downloads_dir();
+    let save_dir = settings.download_dir.clone();
     tracing::info!(
         "loaded device identity {} (hostname={hostname:?}, trusted_devices={}, downloads={})",
         identity.key_id_hex(),
         trust_store.trusted_certificates().len(),
         save_dir.display()
+    );
+    tracing::info!(
+        "settings: clipboard_sync={} computers={} notification_sync={} auto_accept_trusted={}",
+        settings.clipboard_sync_enabled,
+        settings.clipboard_sync_computers,
+        settings.notification_sync_enabled,
+        settings.auto_accept_trusted,
     );
     match opts.pairing_mode {
         PairingMode::Disabled => {
@@ -335,11 +392,15 @@ async fn run_daemon(
     tracing::info!("QuickDrop Windows daemon listening on TCP port {port}");
 
     let peers: Arc<RwLock<mdns::PeerRegistry>> = Arc::new(RwLock::new(mdns::PeerRegistry::new()));
-    let clipboard_sync_enabled = Arc::new(AtomicBool::new(true));
+    let clipboard_sync_enabled = Arc::new(AtomicBool::new(settings.clipboard_sync_enabled));
+    let clipboard_sync_computers = Arc::new(AtomicBool::new(settings.clipboard_sync_computers));
+    let notification_sync_enabled = settings.notification_sync_enabled;
+    let auto_accept_trusted = settings.auto_accept_trusted;
     let clipboard_manager = clipboard::ClipboardManager::new();
     let notification_dedup = Arc::new(Mutex::new(notify::NotificationDeduplicator::new()));
     let clipboard_sync = clipboard_sync::ClipboardSyncCoordinator::new(
         clipboard_sync_enabled.clone(),
+        clipboard_sync_computers,
         peers.clone(),
         trust_store.clone(),
         identity.clone(),
@@ -350,7 +411,7 @@ async fn run_daemon(
     if let Some(tray) = tray.as_ref() {
         tray.update(|state| {
             state.port = port;
-            state.clipboard_sync_enabled = true;
+            state.clipboard_sync_enabled = settings.clipboard_sync_enabled;
         });
     }
 
@@ -477,12 +538,21 @@ async fn run_daemon(
         let trust_cmd = trust_store.clone();
         let ep_info_cmd = local_endpoint_info.clone();
         let save_dir_cmd = save_dir.clone();
+        let mut settings_cmd = settings.clone();
+        let settings_path_cmd = settings_path.clone();
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     TrayCommand::ToggleClipboardSync => {
                         let next = !clip_enabled.load(Ordering::Relaxed);
                         clip_enabled.store(next, Ordering::Relaxed);
+                        settings_cmd.clipboard_sync_enabled = next;
+                        if let Err(e) = settings_cmd.save(&settings_path_cmd) {
+                            tracing::warn!(
+                                "failed to save settings to {}: {e}",
+                                settings_path_cmd.display()
+                            );
+                        }
                         tracing::info!(
                             "clipboard sync {}",
                             if next { "enabled" } else { "paused" }
@@ -608,6 +678,8 @@ async fn run_daemon(
                 let session_cfg = SessionConfig {
                     pairing_mode: opts.pairing_mode,
                     clipboard_sync_enabled: clipboard_sync_enabled.load(Ordering::Relaxed),
+                    notification_sync_enabled,
+                    auto_accept_trusted,
                     save_dir: save_dir.clone(),
                     consent_tx: consent_tx.clone(),
                 };
@@ -764,7 +836,18 @@ fn main() -> Result<()> {
     if let Some(send_path) = opts.send_file {
         let rt = tokio::runtime::Runtime::new()?;
         return rt.block_on(run_send_cli(
-            send_path,
+            SendRequest::File(send_path),
+            opts.target,
+            endpoint_id,
+            hostname,
+            identity,
+            trust_store,
+        ));
+    }
+    if let Some(send_text) = opts.send_text {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_send_cli(
+            SendRequest::Text(send_text),
             opts.target,
             endpoint_id,
             hostname,
@@ -773,24 +856,38 @@ fn main() -> Result<()> {
         ));
     }
 
+    let settings_path = settings::Settings::default_path();
+    let settings = match settings::Settings::load(&settings_path) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            tracing::warn!(
+                "failed to load settings at {}: {e}; using defaults without overwriting",
+                settings_path.display()
+            );
+            settings::Settings::default()
+        }
+    };
+
+    let clipboard_sync_enabled_initial = settings.clipboard_sync_enabled;
+    let ctx = DaemonContext {
+        settings,
+        settings_path,
+        identity,
+        trust_store,
+        endpoint_id,
+        hostname,
+    };
+
     if opts.no_tray || !cfg!(windows) {
         let rt = tokio::runtime::Runtime::new()?;
-        return rt.block_on(run_daemon(
-            opts,
-            identity,
-            trust_store,
-            endpoint_id,
-            hostname,
-            None,
-            None,
-        ));
+        return rt.block_on(run_daemon(opts, ctx, None, None));
     }
 
     let (tray_cmd_tx, tray_cmd_rx) = mpsc::unbounded_channel();
     let initial_state = TrayState {
         port: 0,
         peers: Vec::new(),
-        clipboard_sync_enabled: true,
+        clipboard_sync_enabled: clipboard_sync_enabled_initial,
         pending_consent: None,
     };
 
@@ -798,15 +895,7 @@ fn main() -> Result<()> {
     let tray_result = tray::run_tray_loop(initial_state, tray_cmd_tx, |controller| {
         worker = Some(std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_daemon(
-                opts,
-                identity,
-                trust_store,
-                endpoint_id,
-                hostname,
-                Some(controller),
-                Some(tray_cmd_rx),
-            ))
+            rt.block_on(run_daemon(opts, ctx, Some(controller), Some(tray_cmd_rx)))
         }));
     });
 
@@ -862,9 +951,29 @@ mod tests {
         assert_eq!(send.target.as_deref(), Some("Pixel"));
         assert!(send.no_tray);
 
+        let send_text = parse_cli_args([
+            "--send-text".to_string(),
+            "hello world".to_string(),
+            "--to".to_string(),
+            "Mac".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(send_text.send_text.as_deref(), Some("hello world"));
+        assert!(send_text.send_file.is_none());
+        assert_eq!(send_text.target.as_deref(), Some("Mac"));
+
         assert!(parse_cli_args(["--help".to_string()]).unwrap().is_none());
         assert!(parse_cli_args(["--pair=bogus".to_string()]).is_err());
         assert!(parse_cli_args(["--send".to_string()]).is_err());
+        assert!(parse_cli_args(["--send-text".to_string()]).is_err());
+        assert!(parse_cli_args([
+            "--send".to_string(),
+            "photo.png".to_string(),
+            "--send-text".to_string(),
+            "hi".to_string(),
+        ])
+        .is_err());
         assert!(parse_cli_args(["--unknown".to_string()]).is_err());
     }
 }
