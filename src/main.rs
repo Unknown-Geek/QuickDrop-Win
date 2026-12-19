@@ -29,13 +29,14 @@ mod ukey2;
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tracing_subscriber::EnvFilter;
 
@@ -227,7 +228,7 @@ async fn run_send_cli(
         capabilities: mdns::default_capabilities(),
         port,
     };
-    let _mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
+    let mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
 
     println!("Scanning for Quick Share peers to send {summary}...");
     let mut registry = mdns::PeerRegistry::new();
@@ -333,7 +334,21 @@ async fn run_send_cli(
         }
     };
     println!("Transfer complete! (Session PIN was {pin})");
+    mdns.shutdown();
     Ok(())
+}
+
+async fn accept_any(
+    listener_v4: &TcpListener,
+    listener_v6: Option<&TcpListener>,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    match listener_v6 {
+        Some(listener_v6) => tokio::select! {
+            res = listener_v4.accept() => res,
+            res = listener_v6.accept() => res,
+        },
+        None => listener_v4.accept().await,
+    }
 }
 
 struct DaemonContext {
@@ -389,7 +404,21 @@ async fn run_daemon(
 
     let listener = TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
-    tracing::info!("QuickDrop Windows daemon listening on TCP port {port}");
+    // mDNS `enable_addr_auto()` advertises both IPv4 and IPv6 addresses, so
+    // listen on IPv6 as well on the same port when supported (on Windows,
+    // IPV6_V6ONLY defaults to true so the two listeners do not conflict).
+    let listener_v6 = match TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).await
+    {
+        Ok(v6) => {
+            tracing::info!("QuickDrop Windows daemon listening on IPv4 and IPv6 TCP port {port}");
+            Some(v6)
+        }
+        Err(e) => {
+            tracing::info!("QuickDrop Windows daemon listening on IPv4 TCP port {port}");
+            tracing::debug!("IPv6 listener unavailable on port {port}: {e}");
+            None
+        }
+    };
 
     let peers: Arc<RwLock<mdns::PeerRegistry>> = Arc::new(RwLock::new(mdns::PeerRegistry::new()));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(settings.clipboard_sync_enabled));
@@ -427,7 +456,7 @@ async fn run_daemon(
         capabilities: mdns::default_capabilities(),
         port,
     };
-    let _mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
+    let mdns = mdns::start_mdns(&mdns_config, peer_tx)?;
 
     clipboard_manager.spawn_watcher(clipboard_tx);
 
@@ -667,7 +696,7 @@ async fn run_daemon(
     tracing::info!("ready — press Ctrl+C or use tray Quit to stop");
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = accept_any(&listener, listener_v6.as_ref()) => {
                 let (stream, remote) = accepted?;
                 tracing::info!("inbound connection from {remote}");
                 let clipboard_manager = clipboard_manager.clone();
@@ -805,6 +834,7 @@ async fn run_daemon(
         }
     }
 
+    mdns.shutdown();
     if let Some(tray) = tray {
         tray.shutdown();
     }

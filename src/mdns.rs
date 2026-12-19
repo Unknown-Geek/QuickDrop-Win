@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -342,11 +343,55 @@ pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
     candidates.into_iter().next()
 }
 
+/// Active mDNS advertisement and browse session.
+///
+/// Explicitly unregisters the advertised service and shuts down the daemon on
+/// [`MdnsHandle::shutdown`] or drop so peers drop stale ephemeral TCP ports
+/// promptly when the app exits or restarts.
+pub struct MdnsHandle {
+    daemon: ServiceDaemon,
+    own_fullname: String,
+    stopped: bool,
+}
+
+impl MdnsHandle {
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        match self.daemon.unregister(&self.own_fullname) {
+            Ok(receiver) => {
+                let _ = receiver.recv_timeout(Duration::from_millis(500));
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "failed to unregister mDNS service {}: {e}",
+                    self.own_fullname
+                );
+            }
+        }
+        if let Err(e) = self.daemon.shutdown() {
+            tracing::debug!("failed to shut down mDNS daemon cleanly: {e}");
+        }
+    }
+}
+
+impl Drop for MdnsHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
 /// Starts advertising and browsing for Quick Share peers.
 ///
-/// The returned [`ServiceDaemon`] must be kept alive for as long as discovery
+/// The returned [`MdnsHandle`] must be kept alive for as long as discovery
 /// should run.
-pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<ServiceDaemon> {
+pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
     let mdns = ServiceDaemon::new()?;
 
     let instance_name = encode_instance_name(&config.endpoint_id);
@@ -367,6 +412,7 @@ pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<Ser
     .enable_addr_auto();
 
     let own_fullname = service_info.get_fullname().to_string();
+    let own_fullname_for_thread = own_fullname.clone();
     mdns.register(service_info)?;
 
     tracing::info!(
@@ -381,7 +427,7 @@ pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<Ser
             match event {
                 ServiceEvent::ServiceResolved(info) => {
                     let fullname = info.get_fullname().to_string();
-                    if fullname == own_fullname {
+                    if fullname == own_fullname_for_thread {
                         continue;
                     }
                     let label = service_instance_label(&fullname);
@@ -420,6 +466,10 @@ pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<Ser
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
+                    if fullname == own_fullname_for_thread {
+                        tracing::warn!("mDNS reported removal of our own service {fullname}");
+                        continue;
+                    }
                     if peer_tx
                         .blocking_send(PeerEvent::Removed { fullname })
                         .is_err()
@@ -433,7 +483,11 @@ pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<Ser
         }
     });
 
-    Ok(mdns)
+    Ok(MdnsHandle {
+        daemon: mdns,
+        own_fullname,
+        stopped: false,
+    })
 }
 
 #[cfg(test)]
