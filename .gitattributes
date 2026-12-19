@@ -1,0 +1,10 @@
+# Normalize line endings; this repo is edited on Windows but tracks macOS/Linux tooling too.
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.lock text eol=lf
+*.json text eol=lf
+LICENSE text eol=lf

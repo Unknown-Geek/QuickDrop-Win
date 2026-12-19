@@ -1,0 +1,25 @@
+[package]
+name = "quickdrop-win"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Windows daemon for QuickDrop: Quick Share discovery, clipboard sync and notification mirroring"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3.4", default-features = false }
+bytes = "1"
+mdns-sd = "0.11"
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winrt-notification = "0.5"
+
+[profile.release]
+lto = "thin"
+strip = true

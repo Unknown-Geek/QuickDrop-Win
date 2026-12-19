@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# IDE / editor settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS noise
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local logs / captures produced while testing the protocol
+/logs/
+*.pcap
+*.pcapng
+*.log
+
+# Local secrets and machine-specific config
+.env
+.env.*
+!.env.example
