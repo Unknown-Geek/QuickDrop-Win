@@ -243,7 +243,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NearbyTransport<S> {
     /// Reads and decrypts the next `OfflineFrame`, handling `KeepAlive`,
     /// `Disconnection`, `BandwidthUpgradeRetry`, `CONTROL`, `PAYLOAD_ACK`,
     /// and reassembling `BYTES` payloads.
-    pub(crate) async fn next_decrypted_event(&mut self) -> Result<Option<SessionEvent>> {
+    #[doc(hidden)]
+    pub async fn next_decrypted_event(&mut self) -> Result<Option<SessionEvent>> {
         let raw = self.read_raw_frame().await?;
         let Some(secure) = self.secure.as_mut() else {
             return Err(NearbyError::protocol("secure channel not initialized"));

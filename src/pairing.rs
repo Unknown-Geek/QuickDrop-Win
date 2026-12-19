@@ -152,7 +152,7 @@ impl ActivePairingGuard {
         }
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn active_id(&self) -> Option<u64> {
         self.inner.lock().unwrap().as_ref().map(|s| s.id)
     }

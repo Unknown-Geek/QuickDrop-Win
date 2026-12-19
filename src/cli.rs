@@ -1,0 +1,557 @@
+//! Command-line parsing, interactive console prompts, and one-shot outbound
+//! subcommand dispatch (`--send`, `--send-text`, `--pair-with`).
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use tokio::sync::mpsc;
+
+use crate::app::{self, DaemonContext};
+use crate::endpoint_info::EndpointInfo;
+use crate::identity::IdentityManager;
+use crate::mdns::{self, PeerDevice, PeerEvent, PeerRegistry};
+use crate::model::{DeviceType, PairingUseCase};
+use crate::pairing::PairingMode;
+use crate::protocol::{self, ConsentDecision, ConsentPromptRequest};
+use crate::settings::Settings;
+use crate::trust::TrustStore;
+use crate::{shortcut, storage};
+
+/// Parsed command-line options for `quickdrop-win`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CliOptions {
+    pub pairing_mode: Option<PairingMode>,
+    pub pair_with: Option<String>,
+    pub pair_use_case: PairingUseCase,
+    pub send_file: Option<PathBuf>,
+    pub send_text: Option<String>,
+    pub target: Option<String>,
+    pub no_tray: bool,
+}
+
+/// Parses command-line arguments (excluding `argv[0]`).
+///
+/// Returns `Ok(None)` after printing `--help` output.
+pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliOptions>> {
+    let mut iter = args.into_iter().peekable();
+    let mut opts = CliOptions {
+        pairing_mode: None,
+        pair_with: None,
+        pair_use_case: PairingUseCase::ClipboardSync,
+        send_file: None,
+        send_text: None,
+        target: None,
+        no_tray: false,
+    };
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: quickdrop-win [OPTIONS]\n\n\
+                     Options:\n\
+                       --pair [notification_sync|clipboard_sync]     Force QR pairing acceptance (optional filter)\n\
+                       --no-pair                                     Reject incoming QR pairing setup requests\n\
+                       --pair-with <name_or_id>                      Initiate QR pairing with a peer (e.g. Mac)\n\
+                       --use-case <clipboard_sync|notification_sync> Use case for --pair-with (default: clipboard_sync)\n\
+                       --send <path>                                 Send a file to a discovered peer and exit\n\
+                       --send-text <text>                            Send plain text to a discovered peer and exit\n\
+                       --to <name_or_id>                             Target peer name or endpoint ID for --send/--send-text\n\
+                       --no-tray, --console                          Run headless in terminal (stdin prompts & terminal QR)\n\
+                       -h, --help                                    Show this help text."
+                );
+                return Ok(None);
+            }
+            "--pair" => {
+                let next_use_case = iter.peek().and_then(|s| PairingUseCase::from_raw(s));
+                if let Some(use_case) = next_use_case {
+                    let _ = iter.next();
+                    opts.pairing_mode = Some(PairingMode::Only(use_case));
+                } else {
+                    opts.pairing_mode = Some(PairingMode::Any);
+                }
+            }
+            "--no-pair" => {
+                opts.pairing_mode = Some(PairingMode::Disabled);
+            }
+            other if other.starts_with("--pair=") => {
+                let raw = &other["--pair=".len()..];
+                let Some(use_case) = PairingUseCase::from_raw(raw) else {
+                    bail!(
+                        "invalid --pair value {raw:?} (expected `notification_sync` or `clipboard_sync`)"
+                    );
+                };
+                opts.pairing_mode = Some(PairingMode::Only(use_case));
+            }
+            "--pair-with" => {
+                let Some(target) = iter.next() else {
+                    bail!("--pair-with requires a peer name or endpoint ID");
+                };
+                opts.pair_with = Some(target);
+            }
+            "--use-case" => {
+                let Some(raw) = iter.next() else {
+                    bail!("--use-case requires `clipboard_sync` or `notification_sync`");
+                };
+                let Some(use_case) = PairingUseCase::from_raw(&raw) else {
+                    bail!(
+                        "invalid --use-case value {raw:?} (expected `notification_sync` or `clipboard_sync`)"
+                    );
+                };
+                opts.pair_use_case = use_case;
+            }
+            "--send" => {
+                let Some(path) = iter.next() else {
+                    bail!("--send requires a file path");
+                };
+                opts.send_file = Some(PathBuf::from(path));
+            }
+            "--send-text" => {
+                let Some(text) = iter.next() else {
+                    bail!("--send-text requires a text string");
+                };
+                opts.send_text = Some(text);
+            }
+            "--to" => {
+                let Some(target) = iter.next() else {
+                    bail!("--to requires a peer name or endpoint ID");
+                };
+                opts.target = Some(target);
+            }
+            "--no-tray" | "--console" => {
+                opts.no_tray = true;
+            }
+            other => bail!("unknown argument {other:?} (run with --help for usage)"),
+        }
+    }
+
+    let one_shot_count = usize::from(opts.send_file.is_some())
+        + usize::from(opts.send_text.is_some())
+        + usize::from(opts.pair_with.is_some());
+    if one_shot_count > 1 {
+        bail!("--send, --send-text, and --pair-with cannot be used together");
+    }
+
+    Ok(Some(opts))
+}
+
+/// Binary entrypoint: initializes logging, parses CLI flags, loads local
+/// state, and dispatches either a one-shot CLI subcommand or the daemon.
+pub fn run() -> Result<()> {
+    app::init_tracing();
+
+    let Some(opts) = parse_cli_args(std::env::args().skip(1))? else {
+        return Ok(());
+    };
+
+    shortcut::set_process_app_id();
+
+    let data_dir = storage::app_data_dir();
+    let settings_path = Settings::default_path();
+    let settings = match Settings::load(&settings_path) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            tracing::warn!(
+                "failed to load settings at {}: {e}; using defaults without overwriting",
+                settings_path.display()
+            );
+            Settings::default()
+        }
+    };
+    let identity = Arc::new(IdentityManager::load_or_create(
+        &data_dir.join("identity.bin"),
+    )?);
+    let trust_store = Arc::new(TrustStore::load(&data_dir.join("trusted_devices.bin"))?);
+    let endpoint_id = mdns::load_or_create_endpoint_id(&data_dir.join("endpoint_id.txt"))?;
+    let hostname = mdns::local_hostname();
+
+    if let Some(target) = opts.pair_with {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_pair_with_cli(
+            target,
+            opts.pair_use_case,
+            endpoint_id,
+            hostname,
+            identity,
+            trust_store,
+        ));
+    }
+    if let Some(send_path) = opts.send_file {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_send_cli(
+            SendRequest::File(send_path),
+            opts.target,
+            endpoint_id,
+            hostname,
+            identity,
+            trust_store,
+        ));
+    }
+    if let Some(send_text) = opts.send_text {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_send_cli(
+            SendRequest::Text(send_text),
+            opts.target,
+            endpoint_id,
+            hostname,
+            identity,
+            trust_store,
+        ));
+    }
+
+    let ctx = DaemonContext {
+        settings,
+        settings_path,
+        identity,
+        trust_store,
+        endpoint_id,
+        hostname,
+    };
+    app::run_daemon_entrypoint(opts, ctx)
+}
+
+/// Prompts on stdin for an inbound transfer when running in headless console mode.
+pub(crate) fn spawn_cli_consent_prompt(req: ConsentPromptRequest) {
+    std::thread::spawn(move || {
+        println!(
+            "\n=== Incoming QuickDrop Transfer ===\nFrom: {}\nPIN:  {}\nInfo: {}",
+            req.device_name, req.pin_code, req.description
+        );
+        if req.allows_trust {
+            print!("Choose [a]ccept / [t]rust & accept / [d]ecline: ");
+        } else {
+            print!("Choose [a]ccept / [d]ecline: ");
+        }
+        let _ = io::stdout().flush();
+
+        let mut line = String::new();
+        let decision = if io::stdin().lock().read_line(&mut line).is_ok() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "a" | "y" | "yes" => ConsentDecision {
+                    accept: true,
+                    trust_device: false,
+                },
+                "t" if req.allows_trust => ConsentDecision {
+                    accept: true,
+                    trust_device: true,
+                },
+                _ => ConsentDecision {
+                    accept: false,
+                    trust_device: false,
+                },
+            }
+        } else {
+            ConsentDecision {
+                accept: false,
+                trust_device: false,
+            }
+        };
+        let _ = req.response_tx.send(decision);
+    });
+}
+
+enum SendRequest {
+    File(PathBuf),
+    Text(String),
+}
+
+async fn discover_and_select_peer(
+    target_filter: Option<&str>,
+    action_label: &str,
+    endpoint_id: [u8; 4],
+) -> Result<PeerDevice> {
+    let (peer_tx, mut peer_rx) = mpsc::channel(32);
+    let mdns = mdns::browse_peers(endpoint_id, peer_tx)?;
+
+    println!("Scanning for Quick Share peers to {action_label}...");
+    let mut registry = PeerRegistry::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), peer_rx.recv()).await {
+            Ok(Some(PeerEvent::Discovered(peer))) => {
+                let matches = target_filter.is_some_and(|filter| {
+                    peer.endpoint_id.eq_ignore_ascii_case(filter)
+                        || peer.info.display_name().eq_ignore_ascii_case(filter)
+                        || peer
+                            .info
+                            .display_name()
+                            .to_ascii_lowercase()
+                            .contains(&filter.to_ascii_lowercase())
+                });
+                registry.upsert(peer);
+                if matches {
+                    break;
+                }
+            }
+            Ok(Some(PeerEvent::Removed { fullname })) => {
+                registry.remove_by_fullname(&fullname);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if target_filter.is_none() && registry.len() == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    mdns.shutdown();
+
+    let mut peers: Vec<PeerDevice> = registry.values().cloned().collect();
+    peers.sort_by(|a, b| a.info.display_name().cmp(b.info.display_name()));
+    if peers.is_empty() {
+        bail!("no Quick Share peers discovered on the LAN");
+    }
+
+    if let Some(filter) = target_filter {
+        peers
+            .into_iter()
+            .find(|p| {
+                p.endpoint_id.eq_ignore_ascii_case(filter)
+                    || p.info.display_name().eq_ignore_ascii_case(filter)
+                    || p.info
+                        .display_name()
+                        .to_ascii_lowercase()
+                        .contains(&filter.to_ascii_lowercase())
+            })
+            .ok_or_else(|| anyhow::anyhow!("no discovered peer matched {filter:?}"))
+    } else if peers.len() == 1 {
+        Ok(peers.remove(0))
+    } else {
+        println!("Discovered peers:");
+        for (idx, peer) in peers.iter().enumerate() {
+            println!(
+                "  [{}] {} (id={}, addr={})",
+                idx + 1,
+                peer.info.display_name(),
+                peer.endpoint_id,
+                peer.addr
+            );
+        }
+        print!("Select peer number: ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        let choice: usize = line.trim().parse()?;
+        if choice == 0 || choice > peers.len() {
+            bail!("invalid peer selection");
+        }
+        Ok(peers.remove(choice - 1))
+    }
+}
+
+async fn run_pair_with_cli(
+    target_filter: String,
+    use_case: PairingUseCase,
+    endpoint_id: [u8; 4],
+    hostname: String,
+    identity: Arc<IdentityManager>,
+    trust_store: Arc<TrustStore>,
+) -> Result<()> {
+    let selected = discover_and_select_peer(
+        Some(&target_filter),
+        &format!("pair ({})", use_case.raw_value()),
+        endpoint_id,
+    )
+    .await?;
+    let local_endpoint_info = EndpointInfo::new(&hostname, DeviceType::Computer);
+
+    println!(
+        "Requesting {} QR pairing from {} ({})...",
+        use_case.raw_value(),
+        selected.info.display_name(),
+        selected.addr
+    );
+    protocol::send_pairing_setup(
+        selected.addr,
+        &endpoint_id,
+        &local_endpoint_info,
+        &identity,
+        &trust_store,
+        use_case,
+    )
+    .await?;
+
+    print!("Paste the quickdrop://pair?... URI from the peer's QR code: ");
+    let _ = io::stdout().flush();
+    let mut uri = String::new();
+    io::stdin().lock().read_line(&mut uri)?;
+    let uri = uri.trim();
+    if uri.is_empty() {
+        bail!("pairing canceled (empty URI)");
+    }
+
+    protocol::send_pairing_confirmation(
+        selected.addr,
+        &endpoint_id,
+        &local_endpoint_info,
+        &identity,
+        &trust_store,
+        selected.info.clone(),
+        uri,
+    )
+    .await?;
+    println!(
+        "Paired with {} for {}!",
+        selected.info.display_name(),
+        use_case.raw_value()
+    );
+    Ok(())
+}
+
+async fn run_send_cli(
+    request: SendRequest,
+    target_filter: Option<String>,
+    endpoint_id: [u8; 4],
+    hostname: String,
+    identity: Arc<IdentityManager>,
+    trust_store: Arc<TrustStore>,
+) -> Result<()> {
+    let summary = match &request {
+        SendRequest::File(file_path) => {
+            if !file_path.is_file() {
+                bail!("file does not exist: {}", file_path.display());
+            }
+            file_path.display().to_string()
+        }
+        SendRequest::Text(text) => format!("text ({} bytes)", text.len()),
+    };
+
+    let local_endpoint_info = EndpointInfo::new(&hostname, DeviceType::Computer);
+    let selected = discover_and_select_peer(
+        target_filter.as_deref(),
+        &format!("send {summary}"),
+        endpoint_id,
+    )
+    .await?;
+
+    println!(
+        "Sending {summary} to {} ({})...",
+        selected.info.display_name(),
+        selected.addr
+    );
+    let pin = match request {
+        SendRequest::File(file_path) => {
+            protocol::send_files(
+                selected.addr,
+                &endpoint_id,
+                &local_endpoint_info,
+                &identity,
+                &trust_store,
+                &[file_path],
+            )
+            .await?
+        }
+        SendRequest::Text(text) => {
+            protocol::send_text(
+                selected.addr,
+                &endpoint_id,
+                &local_endpoint_info,
+                &identity,
+                &trust_store,
+                &text,
+            )
+            .await?
+        }
+    };
+    println!("Transfer complete! (Session PIN was {pin})");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_parse_modes_and_send() {
+        let default = parse_cli_args(Vec::<String>::new()).unwrap().unwrap();
+        assert_eq!(default.pairing_mode, None);
+        assert!(!default.no_tray);
+        assert!(default.send_file.is_none());
+
+        let no_pair = parse_cli_args(["--no-pair".to_string()]).unwrap().unwrap();
+        assert_eq!(no_pair.pairing_mode, Some(PairingMode::Disabled));
+
+        let console = parse_cli_args(["--console".to_string()]).unwrap().unwrap();
+        assert!(console.no_tray);
+
+        let pair = parse_cli_args(["--pair".to_string()]).unwrap().unwrap();
+        assert_eq!(pair.pairing_mode, Some(PairingMode::Any));
+
+        let pair_clip = parse_cli_args(["--pair".to_string(), "clipboard_sync".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pair_clip.pairing_mode,
+            Some(PairingMode::Only(PairingUseCase::ClipboardSync))
+        );
+
+        let pair_eq = parse_cli_args(["--pair=notification_sync".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pair_eq.pairing_mode,
+            Some(PairingMode::Only(PairingUseCase::NotificationSync))
+        );
+
+        let send = parse_cli_args([
+            "--send".to_string(),
+            "photo.png".to_string(),
+            "--to".to_string(),
+            "Pixel".to_string(),
+            "--no-tray".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(send.send_file, Some(PathBuf::from("photo.png")));
+        assert_eq!(send.target.as_deref(), Some("Pixel"));
+        assert!(send.no_tray);
+
+        let send_text = parse_cli_args([
+            "--send-text".to_string(),
+            "hello world".to_string(),
+            "--to".to_string(),
+            "Mac".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(send_text.send_text.as_deref(), Some("hello world"));
+        assert!(send_text.send_file.is_none());
+        assert_eq!(send_text.target.as_deref(), Some("Mac"));
+
+        let pair_with = parse_cli_args([
+            "--pair-with".to_string(),
+            "MACBOOK".to_string(),
+            "--use-case".to_string(),
+            "notification_sync".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(pair_with.pair_with.as_deref(), Some("MACBOOK"));
+        assert_eq!(pair_with.pair_use_case, PairingUseCase::NotificationSync);
+
+        assert!(parse_cli_args(["--help".to_string()]).unwrap().is_none());
+        assert!(parse_cli_args(["--pair=bogus".to_string()]).is_err());
+        assert!(parse_cli_args(["--pair-with".to_string()]).is_err());
+        assert!(parse_cli_args([
+            "--pair-with".to_string(),
+            "Mac".to_string(),
+            "--send-text".to_string(),
+            "hi".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(["--use-case".to_string(), "invalid".to_string(),]).is_err());
+        assert!(parse_cli_args(["--send".to_string()]).is_err());
+        assert!(parse_cli_args(["--send-text".to_string()]).is_err());
+        assert!(parse_cli_args([
+            "--send".to_string(),
+            "photo.png".to_string(),
+            "--send-text".to_string(),
+            "hi".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(["--unknown".to_string()]).is_err());
+    }
+}
