@@ -8,14 +8,14 @@ Implementation details, CLI flags, configuration, verification, and build instru
 
 | Feature | State | Notes |
 | --- | --- | --- |
-| mDNS discovery (`_FC9F5ED42C8A._tcp.local.`) | Working | Dual-stack IPv4/IPv6 listener, persistent `endpoint_id` & preferred port, graceful unregister |
-| UKEY2 + `SecureMessage` encryption | Working | Verified live against Android QuickDrop & macOS QuickDrop |
-| PIN-verified trust & auto-accept | Working | Persisted with DPAPI protection in `%APPDATA%\QuickDrop\trusted_devices.bin` |
-| File transfers (inbound & outbound) | Working | Streams to `.part` temp files with filename sanitization, collision numbering, and atomic rename |
-| Text, URL & Wi-Fi credential transfers | Working | Safe `http`/`https` check before opening URLs; Wi-Fi passwords copied without logging plaintext |
+| mDNS discovery (`_FC9F5ED42C8A._tcp.local.`) | Working | Dual-stack IPv4/IPv6 listener, persistent `endpoint_id` & preferred port, graceful unregister; transactional reloads on network/power changes with generation-tagged events and polling fallback |
+| UKEY2 + `SecureMessage` encryption | Working | Verified live against Android QuickDrop & macOS QuickDrop; handshake frames use a shorter read timeout than steady-state keep-alives |
+| PIN-verified trust & auto-accept | Working | Persisted with DPAPI protection in `%APPDATA%\QuickDrop\trusted_devices.bin`; cross-process locked read-modify-write, preserves grants and creation dates, corrupt files error instead of resetting, reloaded before inbound sessions |
+| File transfers (inbound & outbound) | Working | Streams to uniquely reserved `.part` temp files with filename sanitization/truncation, collision numbering, atomic rename, cleanup on failure, exact-size checks, and disk-space validation |
+| Text, URL & Wi-Fi credential transfers | Working | Safe `http`/`https` check before opening URLs; bounded wait for `BYTES` payloads; Wi-Fi passwords copied without logging plaintext |
 | QR pairing (`clipboard_sync` / `notification_sync`) | Working | Enabled by default with a DPI-aware Win32 GDI QR popup (one active session, 2-min timeout); closes on success, failure, cancel, or timeout |
 | Notification mirroring (Android → Windows) | Working | Native Windows toast via `QuickDrop.Windows` AppUserModelID + deduplication |
-| Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + latest-value coalescing |
+| Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + per-target sequenced latest-value coalescing |
 | Windows system tray UI | Working | Background menu with native PIN consent & QR dialogs, peer send submenu, and settings toggles |
 
 ---
@@ -71,7 +71,7 @@ All user state lives under `%APPDATA%\QuickDrop\`:
 | File | Purpose |
 | --- | --- |
 | `identity.bin` | DPAPI-protected P-256 device identity key |
-| `trusted_devices.bin` | DPAPI-protected trusted peer certificates & feature grants |
+| `trusted_devices.bin` | DPAPI-protected trusted peer certificates & feature grants (updated under an advisory `trusted_devices.bin.lock` file) |
 | `endpoint_id.txt` | Persistent 4-character Quick Share endpoint ID |
 | `listen_port.txt` | Last bound TCP port (reused on restart to avoid stale mDNS caches) |
 | `settings.json` | Persistent toggles & download folder |
@@ -91,6 +91,16 @@ Default `settings.json`:
 ```
 
 Unknown keys in `settings.json` are silently ignored for forward/backward compatibility.
+
+Persistent logs redact session PINs and received URL/SSID values. The terminal consent prompt and `--no-tray` headless QR pairing flow still print the PIN (and QR URI) to stdout only, so a user at the console can complete pairing.
+
+### Reliability & privacy hardening
+
+- **Atomic persistence:** storage writes go to a unique temp file, `sync_all` errors are checked, and partial temp files are removed on failure. Trust updates take an in-process mutex plus a cross-process file lock, re-read the latest on-disk map before mutating, and never overwrite a corrupt store with an empty one.
+- **mDNS reloads:** the Win32 network/power monitor uses a hidden top-level window with a unique registered class so `WM_POWERBROADCAST` is delivered; startup waits for an init handshake and falls back to 5-second interface polling if event-driven notifications are unavailable. Reloads build and register the replacement daemon before swapping, retry failures with capped exponential backoff (2 s → 60 s), and tag discovery events with a browser generation so stale events cannot repopulate the peer list.
+- **Inbound connection limits:** listener accept errors are logged with a short backoff instead of stopping the daemon, at most 16 inbound connections are handled concurrently, and handshake reads time out after 10 seconds.
+- **Transfer safety:** incoming files reserve destinations across concurrent transfers, reject duplicate payload IDs, verify exact `BYTES` payload sizes, and remove `.part` files on drop. Outbound sends open each file once, announce its handle size, and verify the bytes actually sent.
+- **Clipboard ordering:** per-target sequence numbers ensure a drained queued clipboard change cannot overwrite a newer local change that started while the previous transfer was finishing.
 
 ---
 

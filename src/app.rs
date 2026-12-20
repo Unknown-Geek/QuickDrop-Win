@@ -7,10 +7,11 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, RwLock, Semaphore};
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::{spawn_cli_consent_prompt, CliOptions};
@@ -24,6 +25,12 @@ use crate::{
 };
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of concurrently handled inbound connections.
+const MAX_INBOUND_CONNECTIONS: usize = 16;
+
+/// Brief delay after a listener accept error to avoid a tight error loop.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 struct LogMakeWriter {
@@ -363,10 +370,17 @@ pub async fn run_daemon(
             std::collections::HashSet::new();
         let cached_hostnames: Arc<Mutex<std::collections::HashMap<Ipv4Addr, String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mut active_generation = mdns::INITIAL_GENERATION;
 
         while let Some(event) = peer_rx.recv().await {
             match event {
-                mdns::PeerEvent::Discovered(peer) => {
+                mdns::PeerEvent::Discovered { generation, peer } => {
+                    if generation != active_generation {
+                        tracing::debug!(
+                            "ignoring mDNS discovery from stale generation {generation} (active {active_generation})"
+                        );
+                        continue;
+                    }
                     let lookup_target = if !peer.info.is_quickdrop_peer
                         && peer.info.name.as_deref() == Some(mdns::UNNAMED_PEER_FALLBACK)
                     {
@@ -447,7 +461,16 @@ pub async fn run_daemon(
                         }
                     }
                 }
-                mdns::PeerEvent::Removed { fullname } => {
+                mdns::PeerEvent::Removed {
+                    generation,
+                    fullname,
+                } => {
+                    if generation != active_generation {
+                        tracing::debug!(
+                            "ignoring mDNS removal from stale generation {generation} (active {active_generation})"
+                        );
+                        continue;
+                    }
                     let mut guard = peers_writer.write().await;
                     if let Some(removed) = guard.remove_by_fullname(&fullname) {
                         tracing::info!(
@@ -465,7 +488,14 @@ pub async fn run_daemon(
                         tracing::debug!("ignoring mDNS removal for untracked service {fullname}");
                     }
                 }
-                mdns::PeerEvent::Cleared => {
+                mdns::PeerEvent::Cleared { generation } => {
+                    if generation < active_generation {
+                        tracing::debug!(
+                            "ignoring stale mDNS clear for generation {generation} (active {active_generation})"
+                        );
+                        continue;
+                    }
+                    active_generation = generation;
                     attempted_lookups.clear();
                     if let Ok(mut map) = cached_hostnames.lock() {
                         map.clear();
@@ -500,9 +530,8 @@ pub async fn run_daemon(
         while let Some(req) = consent_rx.recv().await {
             if let Some(tray) = tray_consent.as_ref() {
                 tracing::info!(
-                    "showing approval dialog for {} (PIN {}): {}",
+                    "showing approval dialog for {}: {}",
                     req.device_name,
-                    req.pin_code,
                     req.description
                 );
                 let info = TrayConsentInfo {
@@ -638,7 +667,7 @@ pub async fn run_daemon(
                             )
                             .await
                             {
-                                Ok((pin, working_addr)) => {
+                                Ok((_, working_addr)) => {
                                     if let Some(fp) = peer.info.key_fingerprint.as_deref() {
                                         peers_send
                                             .write()
@@ -646,7 +675,7 @@ pub async fn run_daemon(
                                             .promote_working_addr(fp, working_addr);
                                     }
                                     tracing::info!(
-                                        "sent {} to {name} ({working_addr}, PIN {pin})",
+                                        "sent {} to {name} ({working_addr})",
                                         path.display()
                                     );
                                     notify::try_show_status_notification(
@@ -682,10 +711,25 @@ pub async fn run_daemon(
     }
 
     tracing::info!("ready — press Ctrl+C or use tray Quit to stop");
+    let inbound_connections = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = accept_any(&listener, listener_v6.as_ref()) => {
-                let (stream, remote) = accepted?;
+                let (stream, remote) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!("inbound accept failed: {e}");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = inbound_connections.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        "rejecting inbound connection from {remote}: {MAX_INBOUND_CONNECTIONS} active connection limit reached"
+                    );
+                    drop(stream);
+                    continue;
+                };
                 // Disable Nagle's algorithm so small sequential handshake and
                 // payload frames do not stall on delayed ACKs.
                 let _ = stream.set_nodelay(true);
@@ -714,6 +758,7 @@ pub async fn run_daemon(
                 };
                 let peers_for_conn = peers.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let (outcome, auth_fp) = match protocol::handle_connection_tracked(stream, identity, trust_store, session_cfg).await {
                         Ok(res) => res,
                         Err(e) => {
@@ -740,10 +785,13 @@ pub async fn run_daemon(
                             }
                         }
                         Some(IncomingEvent::Url { url, sender_name }) => {
-                            tracing::info!("incoming URL from {sender_name}: {url}");
+                            tracing::info!(
+                                "incoming URL from {sender_name} ({} bytes)",
+                                url.len()
+                            );
                             if transfer::is_safe_url(&url) {
-                                if let Err(e) = transfer::open_with_shell(&url) {
-                                    tracing::warn!("failed to open URL {url}: {e}");
+                                if transfer::open_with_shell(&url).is_err() {
+                                    tracing::warn!("failed to open received URL from {sender_name}");
                                 }
                                 notify::try_show_status_notification(
                                     "Link received",
@@ -751,11 +799,14 @@ pub async fn run_daemon(
                                     &url,
                                 );
                             } else {
-                                tracing::warn!("blocked unsafe URL scheme from {sender_name}: {url}");
+                                tracing::warn!(
+                                    "blocked unsafe URL scheme from {sender_name} ({} bytes)",
+                                    url.len()
+                                );
                             }
                         }
                         Some(IncomingEvent::WifiCredentials { ssid, password, sender_name }) => {
-                            tracing::info!("incoming Wi-Fi credentials from {sender_name} for SSID {ssid:?}");
+                            tracing::info!("incoming Wi-Fi credentials from {sender_name}");
                             if !password.is_empty() {
                                 if let Err(e) = clipboard_manager.apply_remote_text(&password) {
                                     tracing::warn!("failed to copy Wi-Fi password: {e:#}");
@@ -798,7 +849,7 @@ pub async fn run_daemon(
                             uri,
                         }) => {
                             tracing::info!(
-                                "opening QR pairing prompt for {device_name} ({fingerprint}, {}, PIN {pin_code})",
+                                "opening QR pairing prompt for {device_name} ({fingerprint}, {})",
                                 use_case.raw_value()
                             );
                             if use_gui_qr {

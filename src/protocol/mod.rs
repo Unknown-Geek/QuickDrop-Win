@@ -50,6 +50,13 @@ use crate::trust::TrustStore;
 /// How long to wait for the user to accept or decline an incoming transfer.
 pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum time to wait for an expected `BYTES` payload after accepting.
+pub const PAYLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum number of unexpected payload IDs ignored while waiting for the
+/// expected `BYTES` payload.
+const MAX_UNEXPECTED_PAYLOAD_IDS: usize = 16;
+
 /// Per-address TCP connect timeout used when falling back across a peer's
 /// advertised IPv4 and IPv6 addresses (avoids Windows' 21-second SYN stall).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -191,6 +198,9 @@ async fn handle_session_inner<S: AsyncRead + AsyncWrite + Unpin>(
     config: &SessionConfig,
     auth_fp_out: &mut Option<String>,
 ) -> Result<Option<IncomingEvent>> {
+    if let Err(e) = trust_store.reload_from_disk() {
+        tracing::warn!("failed to reload trust store before inbound session: {e}");
+    }
     let mut session = InboundSession::new(stream);
     let outcome = session.accept(identity, trust_store).await?;
 
@@ -204,8 +214,7 @@ async fn handle_session_inner<S: AsyncRead + AsyncWrite + Unpin>(
         .map(|d| d.display_name().to_string())
         .unwrap_or_else(|| "AndroidDevice".to_string());
     tracing::info!(
-        "session established with {device_name} | pin={} | authenticated={} | quickdrop_peer={} | receiver_auth_accepted={}",
-        session.pin_code().unwrap_or("?"),
+        "session established with {device_name} | authenticated={} | quickdrop_peer={} | receiver_auth_accepted={}",
         session.is_authenticated(),
         session.is_quickdrop_peer(),
         session.receiver_authentication_accepted(),
@@ -388,24 +397,39 @@ pub(crate) async fn wait_for_bytes_payload<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut InboundSession<S>,
     expected_payload_id: i64,
 ) -> Result<Vec<u8>> {
-    loop {
-        match session.next_event().await? {
-            SessionEvent::BytesPayload { id, data } if id == expected_payload_id => {
-                return Ok(data);
+    let wait = async {
+        let mut unexpected_ids = 0usize;
+        loop {
+            match session.next_event().await? {
+                SessionEvent::BytesPayload { id, data } if id == expected_payload_id => {
+                    return Ok(data);
+                }
+                SessionEvent::BytesPayload { id, .. } => {
+                    unexpected_ids += 1;
+                    tracing::debug!(
+                        "ignoring unexpected payload ID {id} (expected {expected_payload_id}, {unexpected_ids}/{MAX_UNEXPECTED_PAYLOAD_IDS})"
+                    );
+                    if unexpected_ids > MAX_UNEXPECTED_PAYLOAD_IDS {
+                        return Err(NearbyError::protocol(
+                            "peer sent too many unexpected payload IDs",
+                        )
+                        .into());
+                    }
+                }
+                SessionEvent::Disconnected => {
+                    return Err(NearbyError::protocol(
+                        "peer disconnected before sending expected payload",
+                    )
+                    .into());
+                }
+                SessionEvent::TransferSetup(_) | SessionEvent::FileChunk(_) => {}
             }
-            SessionEvent::BytesPayload { id, .. } => {
-                tracing::debug!(
-                    "ignoring unexpected payload ID {id} (expected {expected_payload_id})"
-                );
-            }
-            SessionEvent::Disconnected => {
-                return Err(NearbyError::protocol(
-                    "peer disconnected before sending expected payload",
-                )
-                .into());
-            }
-            SessionEvent::TransferSetup(_) | SessionEvent::FileChunk(_) => {}
         }
+    };
+
+    match tokio::time::timeout(PAYLOAD_WAIT_TIMEOUT, wait).await {
+        Ok(result) => result,
+        Err(_) => Err(NearbyError::Canceled(CancellationReason::TimedOut).into()),
     }
 }
 

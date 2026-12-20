@@ -19,7 +19,7 @@ use crate::secure_message::encode_message;
 use crate::trust::TrustStore;
 use crate::ukey2::ServerHandshake;
 
-use super::transport::NearbyTransport;
+use super::transport::{NearbyTransport, ACK_TIMEOUT, HANDSHAKE_TIMEOUT};
 use super::{
     build_connection_response, build_paired_key_encryption, build_paired_key_result,
     is_cancel_frame, is_ignorable_inbound_setup_frame, InboundHandshakeOutcome, InboundState,
@@ -88,6 +88,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundSession<S> {
     /// Runs the full inbound handshake (`ConnectionRequest`, UKEY2,
     /// `ConnectionResponse`, `PairedKeyEncryption`, and `PairedKeyResult`).
     pub async fn accept(
+        &mut self,
+        identity: &IdentityManager,
+        trust_store: &TrustStore,
+    ) -> Result<InboundHandshakeOutcome> {
+        self.transport.set_read_timeout(HANDSHAKE_TIMEOUT);
+        let result = self.accept_inner(identity, trust_store).await;
+        self.transport.set_read_timeout(ACK_TIMEOUT);
+        result
+    }
+
+    async fn accept_inner(
         &mut self,
         identity: &IdentityManager,
         trust_store: &TrustStore,

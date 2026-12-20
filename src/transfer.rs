@@ -6,9 +6,10 @@
 //! traversal protection.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{NearbyError, Result};
 use crate::model::FileMetadata;
@@ -19,6 +20,26 @@ use crate::proto::nearby_sharing::file_metadata::Type as ProtoFileType;
 /// Chunk size used when streaming outbound files (matches
 /// `OutboundNearbyConnection.swift:622`).
 pub const FILE_CHUNK_SIZE: usize = 512 * 1024;
+
+/// Maximum number of files accepted in a single inbound introduction.
+const MAX_INCOMING_FILES: usize = 256;
+
+/// Maximum filename length in UTF-16 code units, leaving room for the
+/// `" (n)"` collision suffix and the `.part` suffix on Windows.
+const MAX_FILENAME_UTF16: usize = 180;
+
+static RESERVED_DESTINATIONS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn reserved_destinations() -> &'static Mutex<HashSet<PathBuf>> {
+    RESERVED_DESTINATIONS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn release_destination(path: &Path) {
+    let mut reserved = reserved_destinations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reserved.remove(path);
+}
 
 /// Returns `%USERPROFILE%\Downloads\QuickDrop`, falling back to the app data
 /// directory if the OS Downloads directory cannot be resolved.
@@ -51,13 +72,14 @@ pub fn sanitize_filename(raw: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "file".to_string();
     }
+    let trimmed = truncate_filename(trimmed);
 
     // Prefix Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
     // `COM1`-`COM9`, `LPT1`-`LPT9`) even when followed by an extension.
     let stem = trimmed
         .split('.')
         .next()
-        .unwrap_or(trimmed)
+        .unwrap_or(&trimmed)
         .to_ascii_uppercase();
     let is_reserved = matches!(
         stem.as_str(),
@@ -87,7 +109,40 @@ pub fn sanitize_filename(raw: &str) -> String {
     if is_reserved {
         format!("_{trimmed}")
     } else {
-        trimmed.to_string()
+        trimmed
+    }
+}
+
+/// Truncates an overlong filename to [`MAX_FILENAME_UTF16`] UTF-16 code
+/// units while preserving a reasonably short extension.
+fn truncate_filename(name: &str) -> String {
+    if name.encode_utf16().count() <= MAX_FILENAME_UTF16 {
+        return name.to_string();
+    }
+    let path = Path::new(name);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.encode_utf16().count() <= 32)
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let stem = name.strip_suffix(&ext).unwrap_or(name);
+    let budget = MAX_FILENAME_UTF16.saturating_sub(ext.encode_utf16().count());
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in stem.chars() {
+        let len = ch.len_utf16();
+        if units + len > budget {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    let stem = out.trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        "file".to_string()
+    } else {
+        format!("{stem}{ext}")
     }
 }
 
@@ -105,9 +160,23 @@ pub fn unique_destination_path(
     raw_name: &str,
     used: &mut HashSet<PathBuf>,
 ) -> PathBuf {
+    unique_destination_path_inner(save_dir, raw_name, used, None)
+}
+
+fn unique_destination_path_inner(
+    save_dir: &Path,
+    raw_name: &str,
+    used: &mut HashSet<PathBuf>,
+    reserved: Option<&HashSet<PathBuf>>,
+) -> PathBuf {
+    let is_available = |candidate: &Path| {
+        !candidate.exists()
+            && !part_path_for(candidate).exists()
+            && reserved.is_none_or(|set| !set.contains(candidate))
+    };
     let safe = sanitize_filename(raw_name);
     let initial = save_dir.join(&safe);
-    if !initial.exists() && !part_path_for(&initial).exists() && used.insert(initial.clone()) {
+    if is_available(&initial) && used.insert(initial.clone()) {
         return initial;
     }
 
@@ -127,10 +196,7 @@ pub fn unique_destination_path(
             format!("{stem} ({counter}).{ext}")
         };
         let candidate = save_dir.join(candidate_name);
-        if !candidate.exists()
-            && !part_path_for(&candidate).exists()
-            && used.insert(candidate.clone())
-        {
+        if is_available(&candidate) && used.insert(candidate.clone()) {
             return candidate;
         }
         counter += 1;
@@ -241,8 +307,40 @@ struct PendingFile {
     bytes_written: i64,
 }
 
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.part_dest);
+        release_destination(&self.dest);
+    }
+}
+
+#[cfg(windows)]
+fn available_disk_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(windows))]
+fn available_disk_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
 impl IncomingFileWriter {
     pub fn prepare(save_dir: &Path, files: Vec<(i64, FileMetadata)>) -> Result<Self> {
+        if files.len() > MAX_INCOMING_FILES {
+            return Err(NearbyError::protocol(format!(
+                "too many files in introduction ({} > {MAX_INCOMING_FILES})",
+                files.len()
+            )));
+        }
         fs::create_dir_all(save_dir).map_err(|e| {
             NearbyError::InputOutput(format!("failed to create {}: {e}", save_dir.display()))
         })?;
@@ -254,9 +352,24 @@ impl IncomingFileWriter {
             if meta.size < 0 {
                 return Err(NearbyError::protocol("negative file size in introduction"));
             }
-            let dest = unique_destination_path(save_dir, &meta.name, &mut used);
+            if pending.contains_key(&payload_id) {
+                return Err(NearbyError::protocol(format!(
+                    "duplicate file payload ID {payload_id}"
+                )));
+            }
+            let dest = {
+                let mut reserved = reserved_destinations()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let dest =
+                    unique_destination_path_inner(save_dir, &meta.name, &mut used, Some(&reserved));
+                reserved.insert(dest.clone());
+                dest
+            };
             let part_dest = part_path_for(&dest);
-            total_bytes = total_bytes.saturating_add(meta.size as u64);
+            total_bytes = total_bytes
+                .checked_add(meta.size as u64)
+                .ok_or_else(|| NearbyError::protocol("total file size overflow"))?;
             pending.insert(
                 payload_id,
                 PendingFile {
@@ -267,6 +380,14 @@ impl IncomingFileWriter {
                     bytes_written: 0,
                 },
             );
+        }
+
+        if let Some(available) = available_disk_space(save_dir) {
+            if total_bytes > available {
+                return Err(NearbyError::protocol(format!(
+                    "not enough disk space for incoming transfer ({total_bytes} bytes requested, {available} available)"
+                )));
+            }
         }
 
         Ok(Self {
@@ -280,12 +401,16 @@ impl IncomingFileWriter {
     /// Creates empty `.part` temp files once the user accepts the transfer.
     pub fn create_files(&mut self) -> Result<()> {
         for entry in self.pending.values_mut() {
-            let file = File::create(&entry.part_dest).map_err(|e| {
-                NearbyError::InputOutput(format!(
-                    "failed to create {}: {e}",
-                    entry.part_dest.display()
-                ))
-            })?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&entry.part_dest)
+                .map_err(|e| {
+                    NearbyError::InputOutput(format!(
+                        "failed to create {}: {e}",
+                        entry.part_dest.display()
+                    ))
+                })?;
             entry.file = Some(file);
         }
         Ok(())
@@ -354,7 +479,10 @@ impl IncomingFileWriter {
                     entry.bytes_written, entry.meta.size
                 )));
             }
-            let finished = self.pending.remove(&id).unwrap();
+            let finished = self
+                .pending
+                .remove(&id)
+                .ok_or_else(|| NearbyError::protocol("file entry disappeared"))?;
             let final_path = commit_part_file(finished)?;
             self.saved_files.push(final_path);
         }
@@ -366,14 +494,20 @@ impl IncomingFileWriter {
     /// `InboundNearbyConnection.swift:317-336`). Returns `Ok(Some(all_done))`
     /// if `id` matched a pending file, or `Ok(None)` otherwise.
     pub fn write_bytes_file(&mut self, id: i64, data: &[u8]) -> Result<Option<bool>> {
-        if !self.pending.contains_key(&id) {
+        let Some(entry) = self.pending.get_mut(&id) else {
             return Ok(None);
-        }
-        let entry = self.pending.get_mut(&id).unwrap();
-        if data.len() as i64 > entry.meta.size {
+        };
+        if entry.bytes_written != 0 {
             return Err(NearbyError::protocol(
-                "Transferred file size exceeds previously specified value",
+                "BYTES payload received after partial FILE chunks",
             ));
+        }
+        if data.len() as i64 != entry.meta.size {
+            return Err(NearbyError::protocol(format!(
+                "BYTES payload size mismatch for file {id}: expected {} bytes, got {}",
+                entry.meta.size,
+                data.len()
+            )));
         }
         let file = entry
             .file
@@ -383,7 +517,10 @@ impl IncomingFileWriter {
             .map_err(|e| NearbyError::InputOutput(format!("file write failed: {e}")))?;
         entry.bytes_written = data.len() as i64;
         self.bytes_transferred = self.bytes_transferred.saturating_add(data.len() as u64);
-        let finished = self.pending.remove(&id).unwrap();
+        let finished = self
+            .pending
+            .remove(&id)
+            .ok_or_else(|| NearbyError::protocol("file entry disappeared"))?;
         let final_path = commit_part_file(finished)?;
         self.saved_files.push(final_path);
         Ok(Some(self.pending.is_empty()))
@@ -409,14 +546,10 @@ impl IncomingFileWriter {
             }
         }
 
-        let incomplete: Vec<PendingFile> = self.pending.drain().map(|(_, entry)| entry).collect();
-        let had_incomplete = !incomplete.is_empty();
-        for mut entry in incomplete {
-            let created = entry.file.take().is_some();
-            if created {
-                let _ = fs::remove_file(&entry.part_dest);
-            }
-        }
+        let had_incomplete = !self.pending.is_empty();
+        // Dropping each PendingFile removes its `.part` file and releases the
+        // destination reservation.
+        self.pending.clear();
         !had_incomplete && !self.saved_files.is_empty()
     }
 }
@@ -429,15 +562,16 @@ fn commit_part_file(mut entry: PendingFile) -> Result<PathBuf> {
             .map_err(|e| NearbyError::InputOutput(format!("file flush failed: {e}")))?;
         let _ = file.sync_all();
     }
-    fs::rename(&entry.part_dest, &entry.dest).map_err(|e| {
+    let dest = entry.dest.clone();
+    fs::rename(&entry.part_dest, &dest).map_err(|e| {
         let _ = fs::remove_file(&entry.part_dest);
         NearbyError::InputOutput(format!(
             "failed to rename {} to {}: {e}",
             entry.part_dest.display(),
-            entry.dest.display()
+            dest.display()
         ))
     })?;
-    Ok(entry.dest)
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -589,6 +723,107 @@ mod tests {
         assert!(!dir.join("doc.txt.part").exists());
         assert_eq!(fs::read(dir.join("doc.txt")).unwrap(), b"done");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_file_writer_rejects_truncated_bytes_file_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "quickdrop-bytes-mismatch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut writer = IncomingFileWriter::prepare(
+            &dir,
+            vec![(
+                1,
+                FileMetadata {
+                    name: "short.txt".into(),
+                    size: 10,
+                    mime_type: "text/plain".into(),
+                },
+            )],
+        )
+        .unwrap();
+        writer.create_files().unwrap();
+        assert!(dir.join("short.txt.part").exists());
+        assert!(writer.write_bytes_file(1, b"tiny").is_err());
+        drop(writer);
+        assert!(!dir.join("short.txt.part").exists());
+        assert!(!dir.join("short.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_file_writer_rejects_duplicate_payload_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "quickdrop-duplicate-id-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let meta = || FileMetadata {
+            name: "a.txt".into(),
+            size: 1,
+            mime_type: "text/plain".into(),
+        };
+        assert!(IncomingFileWriter::prepare(&dir, vec![(1, meta()), (1, meta())]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_file_writer_cleans_part_files_on_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-drop-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut writer = IncomingFileWriter::prepare(
+            &dir,
+            vec![(
+                1,
+                FileMetadata {
+                    name: "leftover.txt".into(),
+                    size: 10,
+                    mime_type: "text/plain".into(),
+                },
+            )],
+        )
+        .unwrap();
+        writer.create_files().unwrap();
+        assert!(dir.join("leftover.txt.part").exists());
+        drop(writer);
+        assert!(!dir.join("leftover.txt.part").exists());
+        assert!(!dir.join("leftover.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_prepares_reserve_distinct_destinations() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-reserve-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let meta = || FileMetadata {
+            name: "note.txt".into(),
+            size: 1,
+            mime_type: "text/plain".into(),
+        };
+        let first = IncomingFileWriter::prepare(&dir, vec![(1, meta())]).unwrap();
+        let second = IncomingFileWriter::prepare(&dir, vec![(1, meta())]).unwrap();
+        let first_name = first.pending.values().next().unwrap().dest.clone();
+        let second_name = second.pending.values().next().unwrap().dest.clone();
+        assert_ne!(first_name, second_name);
+        assert_eq!(second_name.file_name().unwrap(), "note (1).txt");
+        drop(first);
+        let third = IncomingFileWriter::prepare(&dir, vec![(1, meta())]).unwrap();
+        let third_name = third.pending.values().next().unwrap().dest.clone();
+        assert_ne!(third_name, second_name);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_filenames_are_truncated_with_extension_preserved() {
+        let raw = format!("{}.txt", "a".repeat(400));
+        let sanitized = sanitize_filename(&raw);
+        assert!(sanitized.encode_utf16().count() <= MAX_FILENAME_UTF16);
+        assert!(sanitized.ends_with(".txt"));
+        assert!(!sanitized.is_empty());
     }
 
     #[test]

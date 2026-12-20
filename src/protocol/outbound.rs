@@ -66,7 +66,7 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     struct OutgoingEntry {
-        path: PathBuf,
+        file: tokio::fs::File,
         name: String,
         size: i64,
         payload_id: i64,
@@ -75,13 +75,15 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let mut entries = Vec::with_capacity(paths.len());
     let mut file_metadata = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = tokio::fs::metadata(path).await?;
+        let file = tokio::fs::File::open(path).await?;
+        let meta = file.metadata().await?;
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
         }
         let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let name = transfer::sanitize_filename(raw_name);
-        let size = meta.len() as i64;
+        let size = i64::try_from(meta.len())
+            .map_err(|_| anyhow::anyhow!("{} is too large to send", path.display()))?;
         let payload_id: i64 = rand::random();
         let (mime_type, kind) = transfer::classify_file(path);
         file_metadata.push(ProtoFileMetadata {
@@ -94,7 +96,7 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
             ..Default::default()
         });
         entries.push(OutgoingEntry {
-            path: path.clone(),
+            file,
             name,
             size,
             payload_id,
@@ -112,7 +114,7 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await?;
     let pin = outbound.pin_code().unwrap_or("?").to_string();
-    tracing::info!("connected to receiver for file transfer (PIN: {pin})");
+    tracing::info!("connected to receiver for file transfer");
 
     let intro = SharingFrame {
         version: Some(sharing_frame::Version::V1 as i32),
@@ -130,12 +132,29 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
     for entry in entries {
-        let mut file = tokio::fs::File::open(&entry.path).await?;
+        let OutgoingEntry {
+            mut file,
+            name,
+            size,
+            payload_id,
+        } = entry;
         let mut offset: i64 = 0;
         loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
+            let remaining = size.saturating_sub(offset);
+            if remaining == 0 {
+                // Check for growth beyond the announced size before sending EOF.
+                let mut probe = [0u8; 1];
+                if file.read(&mut probe).await? > 0 {
+                    bail!("file {name} grew while it was being sent");
+                }
                 break;
+            }
+            let read_len = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..read_len]).await?;
+            if n == 0 {
+                bail!(
+                    "file {name} shrank while it was being sent (expected {size} bytes, read {offset})"
+                );
             }
             let frame = OfflineFrame {
                 version: Some(offline_frame::Version::V1 as i32),
@@ -144,11 +163,11 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     payload_transfer: Some(PayloadTransferFrame {
                         packet_type: Some(PacketType::Data as i32),
                         payload_header: Some(PayloadHeader {
-                            id: Some(entry.payload_id),
+                            id: Some(payload_id),
                             r#type: Some(PayloadType::File as i32),
-                            total_size: Some(entry.size),
+                            total_size: Some(size),
                             is_sensitive: Some(false),
-                            file_name: Some(entry.name.clone()),
+                            file_name: Some(name.clone()),
                             ..Default::default()
                         }),
                         payload_chunk: Some(PayloadChunk {
@@ -165,6 +184,11 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
             outbound.send_offline_frame(&frame).await?;
             offset += n as i64;
         }
+        if offset != size {
+            bail!(
+                "file {name} changed size while it was being sent (expected {size} bytes, sent {offset})"
+            );
+        }
 
         // Send EOF chunk matching OutboundNearbyConnection.swift:661-675.
         let eof = OfflineFrame {
@@ -174,9 +198,9 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 payload_transfer: Some(PayloadTransferFrame {
                     packet_type: Some(PacketType::Data as i32),
                     payload_header: Some(PayloadHeader {
-                        id: Some(entry.payload_id),
+                        id: Some(payload_id),
                         r#type: Some(PayloadType::File as i32),
-                        total_size: Some(entry.size),
+                        total_size: Some(size),
                         is_sensitive: Some(false),
                         ..Default::default()
                     }),
@@ -242,8 +266,8 @@ pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
             None,
         )
         .await?;
+    tracing::info!("connected to receiver for text transfer");
     let pin = outbound.pin_code().unwrap_or("?").to_string();
-    tracing::info!("connected to receiver for text transfer (PIN: {pin})");
     let payload_id: i64 = rand::random();
     let intro = SharingFrame {
         version: Some(sharing_frame::Version::V1 as i32),

@@ -55,7 +55,7 @@ pub struct SessionKeys {
 impl std::fmt::Debug for SessionKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionKeys")
-            .field("pin_code", &self.pin_code)
+            .field("pin_code", &"<redacted>")
             .finish_non_exhaustive()
     }
 }
@@ -432,6 +432,21 @@ mod tests {
         let pin = pin_code_from_auth_key(&key);
         assert_eq!(pin.len(), 4);
         assert!(pin.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn session_keys_debug_redacts_pin_code() {
+        let keys = SessionKeys {
+            auth_key: [1u8; 32],
+            pin_code: "1234".to_string(),
+            encrypt_key: [2u8; 32],
+            decrypt_key: [3u8; 32],
+            send_hmac_key: [4u8; 32],
+            recv_hmac_key: [5u8; 32],
+        };
+        let debug = format!("{keys:?}");
+        assert!(!debug.contains("1234"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]

@@ -281,7 +281,7 @@ async fn discover_and_select_peer(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(500), peer_rx.recv()).await {
-            Ok(Some(PeerEvent::Discovered(peer))) => {
+            Ok(Some(PeerEvent::Discovered { peer, .. })) => {
                 let matches = target_filter.is_some_and(|filter| {
                     peer.endpoint_id.eq_ignore_ascii_case(filter)
                         || peer.info.display_name().eq_ignore_ascii_case(filter)
@@ -296,10 +296,10 @@ async fn discover_and_select_peer(
                     break;
                 }
             }
-            Ok(Some(PeerEvent::Removed { fullname })) => {
+            Ok(Some(PeerEvent::Removed { fullname, .. })) => {
                 registry.remove_by_fullname(&fullname);
             }
-            Ok(Some(PeerEvent::Cleared)) => {
+            Ok(Some(PeerEvent::Cleared { .. })) => {
                 registry.clear_peers();
             }
             Ok(None) => break,

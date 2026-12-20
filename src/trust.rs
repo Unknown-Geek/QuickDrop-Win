@@ -8,8 +8,9 @@
 //! in memory with a five minute TTL and are single-use.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
@@ -57,26 +58,103 @@ pub struct TrustStore {
     certificates: RwLock<HashMap<String, TrustedCertificate>>,
     pending: Mutex<HashMap<String, PendingPairingTrust>>,
     path: Option<PathBuf>,
+    persist_lock: Mutex<()>,
     changes: broadcast::Sender<()>,
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_certificates(path: &Path) -> Result<HashMap<String, TrustedCertificate>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => {
+            return Err(NearbyError::InputOutput(format!(
+                "failed to read trust store {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let plain = storage::unprotect(&raw)?;
+    serde_json::from_slice::<HashMap<String, TrustedCertificate>>(&plain).map_err(|e| {
+        NearbyError::protocol(format!(
+            "failed to parse trust store {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn persist_certificates(path: &Path, certs: &HashMap<String, TrustedCertificate>) -> Result<()> {
+    let json = serde_json::to_vec(certs)
+        .map_err(|e| NearbyError::protocol(format!("failed to serialize trust store: {e}")))?;
+    let protected = storage::protect(&json)?;
+    storage::write_atomic(path, &protected)
+}
+
+/// Cross-process advisory lock held while a persistent trust store is being
+/// read-modified-written. Released automatically when the handle is dropped.
+struct TrustFileLock(File);
+
+impl TrustFileLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            storage::ensure_dir(parent)?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("trusted_devices.bin");
+        let lock_path = path.with_file_name(format!("{file_name}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                NearbyError::InputOutput(format!(
+                    "failed to open trust store lock {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+        file.lock().map_err(|e| {
+            NearbyError::InputOutput(format!(
+                "failed to lock trust store {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for TrustFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl TrustStore {
     pub fn load(path: &Path) -> Result<Self> {
-        let certificates = if path.exists() {
-            let raw = std::fs::read(path).map_err(|e| {
-                NearbyError::InputOutput(format!("failed to read trust store: {e}"))
-            })?;
-            let plain = storage::unprotect(&raw)?;
-            serde_json::from_slice::<HashMap<String, TrustedCertificate>>(&plain)
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let certificates = read_certificates(path)?;
         let (changes, _) = broadcast::channel(16);
         Ok(Self {
             certificates: RwLock::new(certificates),
             pending: Mutex::new(HashMap::new()),
             path: Some(path.to_path_buf()),
+            persist_lock: Mutex::new(()),
             changes,
         })
     }
@@ -87,6 +165,7 @@ impl TrustStore {
             certificates: RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             path: None,
+            persist_lock: Mutex::new(()),
             changes,
         }
     }
@@ -99,44 +178,91 @@ impl TrustStore {
         let _ = self.changes.send(());
     }
 
-    fn persist(&self, certs: &HashMap<String, TrustedCertificate>) -> Result<()> {
+    /// Re-reads the persisted trust store, picking up pairing changes written
+    /// by another process (for example a one-shot CLI command). Returns `true`
+    /// when the in-memory view changed.
+    pub fn reload_from_disk(&self) -> Result<bool> {
         let Some(path) = &self.path else {
-            return Ok(());
+            return Ok(false);
         };
-        let json = serde_json::to_vec(certs)
-            .map_err(|e| NearbyError::protocol(format!("failed to serialize trust store: {e}")))?;
-        let protected = storage::protect(&json)?;
-        storage::write_atomic(path, &protected)
+        let _persist_guard = lock_mutex(&self.persist_lock);
+        let certs = read_certificates(path)?;
+        let changed = {
+            let mut current = lock_write(&self.certificates);
+            if *current == certs {
+                false
+            } else {
+                *current = certs;
+                true
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+        Ok(changed)
+    }
+
+    /// Applies `mutate` to the latest on-disk trust map under an inter-process
+    /// lock, persists it atomically, and then updates the in-memory map.
+    fn update_certificates<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut HashMap<String, TrustedCertificate>) -> bool,
+    {
+        let _persist_guard = lock_mutex(&self.persist_lock);
+        let Some(path) = &self.path else {
+            let mut certs = lock_write(&self.certificates);
+            let changed = mutate(&mut certs);
+            drop(certs);
+            if changed {
+                self.notify_changed();
+            }
+            return;
+        };
+        let _file_lock = match TrustFileLock::acquire(path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                tracing::warn!("failed to lock trust store for update: {e}");
+                return;
+            }
+        };
+        let mut certs = match read_certificates(path) {
+            Ok(certs) => certs,
+            Err(e) => {
+                tracing::warn!("failed to read trust store before update: {e}");
+                return;
+            }
+        };
+        if !mutate(&mut certs) {
+            return;
+        }
+        if let Err(e) = persist_certificates(path, &certs) {
+            tracing::warn!("failed to persist trust store: {e}");
+        }
+        *lock_write(&self.certificates) = certs;
+        self.notify_changed();
     }
 
     pub fn find_trusted_key(&self, secret_id_hash: &[u8]) -> Option<Vec<u8>> {
         let key = hex_encode(secret_id_hash);
-        self.certificates
-            .read()
-            .unwrap()
+        lock_read(&self.certificates)
             .get(&key)
             .map(|cert| cert.certificate_data.clone())
     }
 
     pub fn find_trusted_key_hex(&self, secret_id_hex: &str) -> Option<Vec<u8>> {
         let normalized = normalize_hex(secret_id_hex)?;
-        self.certificates
-            .read()
-            .unwrap()
+        lock_read(&self.certificates)
             .get(&normalized)
             .map(|cert| cert.certificate_data.clone())
     }
 
     pub fn trusted_certificate(&self, secret_id_hex: &str) -> Option<TrustedCertificate> {
         let normalized = normalize_hex(secret_id_hex)?;
-        self.certificates.read().unwrap().get(&normalized).cloned()
+        lock_read(&self.certificates).get(&normalized).cloned()
     }
 
     pub fn trusted_certificates(&self) -> Vec<(String, TrustedCertificate)> {
-        let mut list: Vec<_> = self
-            .certificates
-            .read()
-            .unwrap()
+        let mut list: Vec<_> = lock_read(&self.certificates)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -157,28 +283,24 @@ impl TrustStore {
             return;
         };
         let fingerprint = hex_encode(secret_id);
-        let mut certs = self.certificates.write().unwrap();
-        let existing_grants = certs
-            .get(&fingerprint)
-            .map(|c| c.granted_use_cases.clone())
-            .unwrap_or_default();
-        let mut grants = existing_grants;
-        grants.extend(granted_use_cases.iter().copied());
-
-        certs.insert(
-            fingerprint,
-            TrustedCertificate {
-                device: device.clone(),
-                creation_date_ms: now_ms(),
-                certificate_data,
-                granted_use_cases: grants,
-            },
-        );
-        if let Err(e) = self.persist(&certs) {
-            tracing::warn!("failed to persist trust store: {e}");
-        }
-        drop(certs);
-        self.notify_changed();
+        self.update_certificates(|certs| {
+            let existing = certs.get(&fingerprint);
+            let creation_date_ms = existing.map(|c| c.creation_date_ms).unwrap_or_else(now_ms);
+            let mut grants = existing
+                .map(|c| c.granted_use_cases.clone())
+                .unwrap_or_default();
+            grants.extend(granted_use_cases.iter().copied());
+            certs.insert(
+                fingerprint.clone(),
+                TrustedCertificate {
+                    device: device.clone(),
+                    creation_date_ms,
+                    certificate_data,
+                    granted_use_cases: grants,
+                },
+            );
+            true
+        });
     }
 
     /// Stores a pending trust entry after the user accepted a QR pairing setup.
@@ -196,7 +318,7 @@ impl TrustStore {
             return;
         }
         let pin_hash = sha256(trimmed_pin.as_bytes()).to_vec();
-        self.pending.lock().unwrap().insert(
+        lock_mutex(&self.pending).insert(
             normalized,
             PendingPairingTrust {
                 use_case,
@@ -220,7 +342,7 @@ impl TrustStore {
         if pin_hash.is_empty() {
             return false;
         }
-        let Some(pending) = self.pending.lock().unwrap().remove(&normalized) else {
+        let Some(pending) = lock_mutex(&self.pending).remove(&normalized) else {
             return false;
         };
         if pending.created_at.elapsed() > PENDING_PAIRING_TTL {
@@ -234,7 +356,7 @@ impl TrustStore {
 
     pub fn clear_pending_pairing_trust(&self, secret_id_hex: &str) {
         if let Some(normalized) = normalize_hex(secret_id_hex) {
-            self.pending.lock().unwrap().remove(&normalized);
+            lock_mutex(&self.pending).remove(&normalized);
         }
     }
 
@@ -242,16 +364,13 @@ impl TrustStore {
         let Some(normalized) = normalize_hex(secret_id_hex) else {
             return;
         };
-        let mut certs = self.certificates.write().unwrap();
-        let Some(existing) = certs.get(&normalized).cloned() else {
-            return;
-        };
-        certs.insert(normalized, existing.with_granted_use_case(use_case));
-        if let Err(e) = self.persist(&certs) {
-            tracing::warn!("failed to persist trust store: {e}");
-        }
-        drop(certs);
-        self.notify_changed();
+        self.update_certificates(|certs| {
+            let Some(existing) = certs.get(&normalized).cloned() else {
+                return false;
+            };
+            certs.insert(normalized.clone(), existing.with_granted_use_case(use_case));
+            true
+        });
     }
 
     pub fn has_use_case_grant(
@@ -262,9 +381,7 @@ impl TrustStore {
         let Some(normalized) = secret_id_hex.and_then(normalize_hex) else {
             return false;
         };
-        self.certificates
-            .read()
-            .unwrap()
+        lock_read(&self.certificates)
             .get(&normalized)
             .is_some_and(|c| c.granted_use_cases.contains(&use_case))
     }
@@ -273,14 +390,7 @@ impl TrustStore {
         let Some(normalized) = normalize_hex(secret_id_hex) else {
             return;
         };
-        let mut certs = self.certificates.write().unwrap();
-        if certs.remove(&normalized).is_some() {
-            if let Err(e) = self.persist(&certs) {
-                tracing::warn!("failed to persist trust store: {e}");
-            }
-            drop(certs);
-            self.notify_changed();
-        }
+        self.update_certificates(|certs| certs.remove(&normalized).is_some());
     }
 }
 
@@ -477,5 +587,57 @@ mod tests {
         assert!(reloaded.trusted_certificate(&id_a).is_none());
         assert!(reloaded.has_use_case_grant(PairingUseCase::NotificationSync, Some(&id_b)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_trust_store_returns_error_and_preserves_file() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-trust-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trusted.bin");
+        std::fs::write(&path, b"not-valid-json").unwrap();
+        assert!(TrustStore::load(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-valid-json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_stores_merge_updates_and_reload_sees_them() {
+        let dir =
+            std::env::temp_dir().join(format!("quickdrop-trust-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trusted.bin");
+        let store_a = TrustStore::load(&path).unwrap();
+        let store_b = TrustStore::load(&path).unwrap();
+        store_a.add_trusted(&cert(0x11), &device(), &[]);
+        store_b.add_trusted(&cert(0x22), &device(), &[]);
+
+        let on_disk = TrustStore::load(&path).unwrap();
+        assert!(on_disk.find_trusted_key(&[0x11; 6]).is_some());
+        assert!(on_disk.find_trusted_key(&[0x22; 6]).is_some());
+
+        assert!(store_a.reload_from_disk().unwrap());
+        assert!(store_a.find_trusted_key(&[0x22; 6]).is_some());
+        assert!(!store_a.reload_from_disk().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_add_preserves_creation_date() {
+        let store = TrustStore::in_memory();
+        let id = "ff".repeat(6);
+        store.add_trusted(&cert(0xff), &device(), &[PairingUseCase::ClipboardSync]);
+        let created = store.trusted_certificate(&id).unwrap().creation_date_ms;
+        std::thread::sleep(Duration::from_millis(5));
+        store.add_trusted(&cert(0xff), &device(), &[PairingUseCase::NotificationSync]);
+        let after = store.trusted_certificate(&id).unwrap();
+        assert_eq!(after.creation_date_ms, created);
+        assert!(after
+            .granted_use_cases
+            .contains(&PairingUseCase::ClipboardSync));
+        assert!(after
+            .granted_use_cases
+            .contains(&PairingUseCase::NotificationSync));
     }
 }
