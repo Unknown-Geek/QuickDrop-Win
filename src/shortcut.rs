@@ -423,6 +423,30 @@ pub fn sync_explorer_send_peers(_peers: &[(String, String)]) -> anyhow::Result<(
     Ok(())
 }
 
+/// Removes the per-user Explorer "Send with QuickDrop" cascading menu key
+/// (`HKCU\Software\Classes\*\shell\QuickDropSend`) when QuickDrop exits.
+/// Leaves `SendTo\QuickDrop.lnk` intact for standalone/multi-file sends.
+#[cfg(windows)]
+pub fn remove_explorer_send_menu() -> anyhow::Result<()> {
+    use anyhow::anyhow;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+
+    let key_w = wide(EXPLORER_SHELL_KEY);
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key_w.as_ptr()) };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        return Err(anyhow!(
+            "failed to remove HKCU\\{EXPLORER_SHELL_KEY} (Win32 error {status})"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn remove_explorer_send_menu() -> anyhow::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

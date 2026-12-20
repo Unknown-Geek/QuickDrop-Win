@@ -29,7 +29,7 @@ use crate::{
 
 use inbound::{handle_inbound_event, InboundEventContext};
 pub use logging::init_tracing;
-use peers::{spawn_peer_event_task, sync_explorer_menu_if_changed};
+use peers::spawn_peer_event_task;
 use tray_actions::{spawn_tray_command_task, TrayCommandContext};
 
 /// Maximum number of concurrently handled inbound connections.
@@ -438,8 +438,10 @@ pub async fn run_daemon(
         }
     }
 
-    sync_explorer_menu_if_changed(&explorer_peers_state, Vec::new());
     mdns.shutdown();
+    if let Err(e) = shortcut::remove_explorer_send_menu() {
+        tracing::debug!("failed to remove Explorer Send with QuickDrop menu: {e:#}");
+    }
     if let Some(tray) = tray {
         tray.shutdown();
     }

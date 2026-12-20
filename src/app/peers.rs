@@ -44,7 +44,7 @@ fn explorer_peer_entries(registry: &mdns::PeerRegistry) -> Vec<(String, String)>
     entries
 }
 
-pub(super) fn sync_explorer_menu_if_changed(
+fn sync_explorer_menu_if_changed(
     last_explorer_peers: &Arc<Mutex<Vec<(String, String)>>>,
     next_peers: Vec<(String, String)>,
 ) {
@@ -235,4 +235,3 @@ pub(super) fn spawn_peer_event_task(
         }
     });
 }
-

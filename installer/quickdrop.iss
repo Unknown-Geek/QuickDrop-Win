@@ -28,6 +28,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+AppMutex=Local\QuickDrop.Windows.SingleInstance
 CloseApplications=yes
 CloseApplicationsFilter=quickdrop-win.exe
 RestartApplications=no
@@ -54,56 +55,60 @@ Name: "{userappdata}\Microsoft\Windows\SendTo\QuickDrop"; Filename: "{app}\quick
 [Registry]
 Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: string; ValueName: "DisableExplorerSend"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: not explorersend
 Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: none; ValueName: "DisableExplorerSend"; Flags: deletevalue uninsdeletekeyifempty; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: none; ValueName: ""; Flags: deletevalue uninsdeletekey; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Send with QuickDrop"; Flags: uninsdeletevalue; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\quickdrop-win.exe"; Flags: uninsdeletevalue; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Flags: uninsdeletevalue; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Flags: uninsdeletevalue; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\command"; ValueType: none; Flags: deletekey; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\shell\00_scan"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Choose Device (Scan)..."; Flags: uninsdeletekey; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\shell\00_scan\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quickdrop-win.exe"" --send ""%1"""; Flags: uninsdeletekey; Tasks: explorersend
 
 [Run]
 Filename: "{app}\quickdrop-win.exe"; Description: "{cm:LaunchProgram,QuickDrop}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+procedure StopRunningQuickDrop;
+var
+  ResultCode: Integer;
+begin
+  if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM quickdrop-win.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('Stopped quickdrop-win.exe (exit code ' + IntToStr(ResultCode) + ')');
+    if ResultCode = 0 then
+      Sleep(300);
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningQuickDrop;
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\QuickDropSend');
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  CmdVal: string;
   SendToPath: string;
-  HasContextMenu: Boolean;
-  HasSendTo: Boolean;
-  ContextStatus: string;
-  SendToStatus: string;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('explorersend') then
+  if CurStep = ssPostInstall then
   begin
-    HasContextMenu :=
-      RegQueryStringValue(HKCU, 'Software\Classes\*\shell\QuickDropSend\shell\00_scan\command', '', CmdVal) and
-      (Trim(CmdVal) <> '');
-    SendToPath := ExpandConstant('{userappdata}\Microsoft\Windows\SendTo\QuickDrop.lnk');
-    HasSendTo := FileExists(SendToPath);
-
-    if (not HasContextMenu) or (not HasSendTo) then
+    if not WizardIsTaskSelected('explorersend') then
     begin
-      if HasContextMenu then
-        ContextStatus := '1'
-      else
-        ContextStatus := '0';
-      if HasSendTo then
-        SendToStatus := '1'
-      else
-        SendToStatus := '0';
-      Log(
-        'Explorer integration check failed: context_menu=' + ContextStatus +
-        ', sendto=' + SendToStatus + ' (' + SendToPath + ')'
-      );
-      if not WizardSilent then
-        MsgBox(
-          'Setup could not verify the "Send with QuickDrop" Explorer integration.' + #13#10 + #13#10 +
-          'Re-run QuickDrop Setup with Explorer integration checked, or launch QuickDrop once to register it.',
-          mbInformation, MB_OK
-        );
+      RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\QuickDropSend');
+    end
+    else
+    begin
+      SendToPath := ExpandConstant('{userappdata}\Microsoft\Windows\SendTo\QuickDrop.lnk');
+      if not FileExists(SendToPath) then
+      begin
+        Log('Explorer integration check failed: missing SendTo shortcut (' + SendToPath + ')');
+        if not WizardSilent then
+          MsgBox(
+            'Setup could not verify the "Send with QuickDrop" SendTo shortcut.' + #13#10 + #13#10 +
+            'Re-run QuickDrop Setup with Explorer integration checked, or launch QuickDrop once to register it.',
+            mbInformation, MB_OK
+          );
+      end;
     end;
   end;
 end;
