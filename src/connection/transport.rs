@@ -31,6 +31,11 @@ pub const ACK_INTERVAL: Duration = Duration::from_secs(5);
 /// Inactivity timeout matching `NearbyConnection.ackTimeoutInterval`.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Shorter per-frame timeout applied while the UKEY2/paired-key handshake is
+/// in progress so a stalled or slow-loris peer cannot hold a connection slot
+/// for the full inactivity timeout.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Low-level Quick Share connection framing + encryption layer.
 pub struct NearbyTransport<S> {
     stream: S,

@@ -6,8 +6,11 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{NearbyError, Result};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const DPAPI_PREFIX: &[u8] = b"QDP1";
 
@@ -28,27 +31,50 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         ensure_dir(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp).map_err(|e| {
-            NearbyError::InputOutput(format!("failed to create {}: {e}", tmp.display()))
-        })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("quickdrop");
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{counter}.tmp", std::process::id());
+    let tmp = match parent {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| {
+                NearbyError::InputOutput(format!("failed to create {}: {e}", tmp.display()))
+            })?;
         file.write_all(data).map_err(|e| {
             NearbyError::InputOutput(format!("failed to write {}: {e}", tmp.display()))
         })?;
-        file.sync_all().ok();
+        file.sync_all().map_err(|e| {
+            NearbyError::InputOutput(format!("failed to sync {}: {e}", tmp.display()))
+        })?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| {
+            NearbyError::InputOutput(format!(
+                "failed to replace {} with {}: {e}",
+                path.display(),
+                tmp.display()
+            ))
+        })?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        NearbyError::InputOutput(format!(
-            "failed to replace {} with {}: {e}",
-            path.display(),
-            tmp.display()
-        ))
-    })?;
-    Ok(())
+    result
 }
 
 /// Protects `plaintext` with DPAPI (current-user scope) and prefixes a magic
@@ -145,15 +171,17 @@ fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
-    // Non-Windows builds (used only for cross-platform unit tests) keep the
-    // bytes unchanged.
-    Ok(data.to_vec())
+fn dpapi_protect(_data: &[u8]) -> Result<Vec<u8>> {
+    Err(NearbyError::crypto(
+        "DPAPI protection is only available on Windows; refusing to write plaintext secrets",
+    ))
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
-    Ok(data.to_vec())
+fn dpapi_unprotect(_data: &[u8]) -> Result<Vec<u8>> {
+    Err(NearbyError::crypto(
+        "DPAPI protection is only available on Windows",
+    ))
 }
 
 #[cfg(test)]
@@ -161,6 +189,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn protect_unprotect_round_trip() {
         let data = b"secret signing key bytes";
         let protected = protect(data).unwrap();

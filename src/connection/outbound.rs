@@ -23,7 +23,7 @@ use crate::secure_message::encode_message;
 use crate::trust::TrustStore;
 use crate::ukey2::ClientHandshake;
 
-use super::transport::NearbyTransport;
+use super::transport::{NearbyTransport, ACK_TIMEOUT, HANDSHAKE_TIMEOUT};
 use super::{
     build_connection_response, build_paired_key_encryption, build_paired_key_result,
     is_cancel_frame, is_ignorable_outbound_setup_frame, OutboundHandshakeOutcome, OutboundState,
@@ -77,6 +77,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OutboundSession<S> {
     /// `SERVER_INIT`, `CLIENT_FINISH` + `ConnectionResponse`,
     /// `ConnectionResponse`, `PairedKeyEncryption`, and `PairedKeyResult`).
     pub async fn connect(
+        &mut self,
+        endpoint_id: &[u8],
+        local_endpoint_info: &EndpointInfo,
+        identity: &IdentityManager,
+        trust_store: &TrustStore,
+        qr_code_signing_key: Option<&p256::ecdsa::SigningKey>,
+    ) -> Result<OutboundHandshakeOutcome> {
+        self.transport.set_read_timeout(HANDSHAKE_TIMEOUT);
+        let result = self
+            .connect_inner(
+                endpoint_id,
+                local_endpoint_info,
+                identity,
+                trust_store,
+                qr_code_signing_key,
+            )
+            .await;
+        self.transport.set_read_timeout(ACK_TIMEOUT);
+        result
+    }
+
+    async fn connect_inner(
         &mut self,
         endpoint_id: &[u8],
         local_endpoint_info: &EndpointInfo,

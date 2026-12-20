@@ -96,7 +96,65 @@ pub fn select_clipboard_targets(
 #[derive(Default)]
 struct SyncQueueState {
     active: HashSet<String>,
-    queued: HashMap<String, String>,
+    /// Latest text queued while a transfer for the fingerprint is active.
+    queued: HashMap<String, (u64, String)>,
+    /// Highest local clipboard sequence number observed per fingerprint.
+    latest_seq: HashMap<String, u64>,
+    next_seq: u64,
+}
+
+impl SyncQueueState {
+    /// Allocates a monotonically increasing clipboard-change sequence number.
+    fn allocate_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    /// Records a new clipboard change for `fingerprint`. Returns `true` when
+    /// the caller should start a transfer immediately; otherwise the text is
+    /// queued (or dropped if older than the already-queued text).
+    fn record_change(&mut self, fingerprint: &str, seq: u64, text: String) -> Option<String> {
+        let previous = self.latest_seq.get(fingerprint).copied().unwrap_or(0);
+        if seq < previous {
+            return None;
+        }
+        self.latest_seq.insert(fingerprint.to_string(), seq);
+        if self.active.contains(fingerprint) {
+            let should_replace = self
+                .queued
+                .get(fingerprint)
+                .is_none_or(|(queued_seq, _)| seq > *queued_seq);
+            if should_replace {
+                self.queued.insert(fingerprint.to_string(), (seq, text));
+            }
+            None
+        } else {
+            self.active.insert(fingerprint.to_string());
+            Some(text)
+        }
+    }
+
+    /// Removes the active marker and returns the queued text only if it is
+    /// still the newest change for `fingerprint`.
+    fn finish_and_take_latest(&mut self, fingerprint: &str) -> Option<(u64, String)> {
+        self.active.remove(fingerprint);
+        let queued = self.queued.remove(fingerprint)?;
+        let latest = self.latest_seq.get(fingerprint).copied().unwrap_or(0);
+        (queued.0 == latest).then_some(queued)
+    }
+
+    /// Re-checks that a drained queued change is still the newest one and
+    /// atomically reserves the fingerprint before starting its transfer.
+    fn claim_queued_transfer(&mut self, fingerprint: &str, seq: u64) -> bool {
+        if self.latest_seq.get(fingerprint).copied().unwrap_or(0) > seq {
+            return false;
+        }
+        if self.active.contains(fingerprint) {
+            return false;
+        }
+        self.active.insert(fingerprint.to_string());
+        true
+    }
 }
 
 /// Configuration passed to [`ClipboardSyncCoordinator::new`].
@@ -148,6 +206,9 @@ impl ClipboardSyncCoordinator {
         if !self.is_enabled() || text.is_empty() {
             return;
         }
+        if let Err(e) = self.trust_store.reload_from_disk() {
+            tracing::warn!("failed to reload trust store before clipboard sync: {e}");
+        }
         let include_computers = self.include_computers.load(Ordering::Relaxed);
         let targets = {
             let peers = self.peers.read().await;
@@ -158,36 +219,47 @@ impl ClipboardSyncCoordinator {
             return;
         }
 
+        let seq = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.allocate_seq()
+        };
         tracing::info!(
             "sending clipboard text ({} bytes) to {} trusted device(s)",
             text.len(),
             targets.len()
         );
         for target in targets {
-            self.start_or_queue(target, text.clone());
+            self.start_or_queue(target, text.clone(), seq);
         }
     }
 
-    fn start_or_queue(&self, target: ClipboardSyncTarget, text: String) {
-        {
-            let mut state = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    tracing::error!("clipboard sync coordinator mutex poisoned");
-                    return;
+    fn start_or_queue(&self, target: ClipboardSyncTarget, text: String, seq: u64) {
+        let should_start = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fingerprint = target.fingerprint.clone();
+            match state.record_change(&fingerprint, seq, text.clone()) {
+                Some(start_text) => Some(start_text),
+                None => {
+                    tracing::debug!(
+                        "queued latest clipboard text for {} (transfer already active)",
+                        target.display_name
+                    );
+                    None
                 }
-            };
-            if state.active.contains(&target.fingerprint) {
-                state.queued.insert(target.fingerprint.clone(), text);
-                tracing::debug!(
-                    "queued latest clipboard text for {} (transfer already active)",
-                    target.display_name
-                );
-                return;
             }
-            state.active.insert(target.fingerprint.clone());
+        };
+        if let Some(start_text) = should_start {
+            self.spawn_transfer(target, start_text, seq);
         }
+    }
 
+    fn spawn_transfer(&self, target: ClipboardSyncTarget, text: String, seq: u64) {
         let coordinator = self.clone();
         tokio::spawn(async move {
             let endpoint_info = crate::endpoint_info::EndpointInfo::new(
@@ -228,22 +300,24 @@ impl ClipboardSyncCoordinator {
                 }
             }
 
-            coordinator.finish_and_drain(&target.fingerprint).await;
+            coordinator.finish_and_drain(&target.fingerprint, seq).await;
         });
     }
 
-    async fn finish_and_drain(&self, fingerprint: &str) {
-        let queued_text = {
-            let mut state = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
-            state.active.remove(fingerprint);
-            state.queued.remove(fingerprint)
+    async fn finish_and_drain(&self, fingerprint: &str, seq: u64) {
+        let queued = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.finish_and_take_latest(fingerprint)
         };
-        let Some(text) = queued_text else {
+        let Some((queued_seq, text)) = queued else {
             return;
         };
+        if queued_seq < seq {
+            return;
+        }
 
         let include_computers = self.include_computers.load(Ordering::Relaxed);
         let refreshed_target = {
@@ -252,11 +326,22 @@ impl ClipboardSyncCoordinator {
                 .into_iter()
                 .find(|t| t.fingerprint == fingerprint)
         };
-        if let Some(target) = refreshed_target {
-            tracing::debug!("sending queued clipboard text to {}", target.display_name);
-            self.start_or_queue(target, text);
-        } else {
+        let Some(target) = refreshed_target else {
             tracing::debug!("dropping queued clipboard text for {fingerprint}: no longer eligible");
+            return;
+        };
+        let claimed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.claim_queued_transfer(fingerprint, queued_seq)
+        };
+        if claimed {
+            tracing::debug!("sending queued clipboard text to {}", target.display_name);
+            self.spawn_transfer(target, text, queued_seq);
+        } else {
+            tracing::debug!("dropping stale queued clipboard text for {fingerprint}");
         }
     }
 }
@@ -409,9 +494,38 @@ mod tests {
     #[test]
     fn queue_coalesces_latest_text_while_active() {
         let mut state = SyncQueueState::default();
-        state.active.insert("fp1".into());
-        state.queued.insert("fp1".into(), "first".into());
-        state.queued.insert("fp1".into(), "latest".into());
-        assert_eq!(state.queued.get("fp1").map(String::as_str), Some("latest"));
+        let seq1 = state.allocate_seq();
+        assert_eq!(
+            state.record_change("fp1", seq1, "first".into()),
+            Some("first".to_string())
+        );
+        let seq2 = state.allocate_seq();
+        assert_eq!(state.record_change("fp1", seq2, "second".into()), None);
+        let seq3 = state.allocate_seq();
+        assert_eq!(state.record_change("fp1", seq3, "latest".into()), None);
+        let (queued_seq, text) = state.finish_and_take_latest("fp1").unwrap();
+        assert_eq!(queued_seq, seq3);
+        assert_eq!(text, "latest");
+    }
+
+    #[test]
+    fn stale_drained_text_cannot_overwrite_newer_local_change() {
+        let mut state = SyncQueueState::default();
+        let seq1 = state.allocate_seq();
+        assert!(state.record_change("fp1", seq1, "one".into()).is_some());
+        let seq2 = state.allocate_seq();
+        assert!(state.record_change("fp1", seq2, "two".into()).is_none());
+        let (queued_seq, _text) = state.finish_and_take_latest("fp1").unwrap();
+        assert_eq!(queued_seq, seq2);
+
+        // A newer local copy starts a new transfer before the old task can
+        // dispatch its drained queued text.
+        let seq3 = state.allocate_seq();
+        assert_eq!(
+            state.record_change("fp1", seq3, "three".into()),
+            Some("three".to_string())
+        );
+        assert!(!state.claim_queued_transfer("fp1", queued_seq));
+        assert!(state.active.contains("fp1"));
     }
 }

@@ -71,15 +71,36 @@ impl PeerDevice {
 }
 
 /// Discovery events forwarded from the mDNS background thread to `app.rs`.
+///
+/// Every event carries the browser generation that produced it so events from
+/// a daemon torn down during a reload cannot repopulate the peer registry
+/// after [`PeerEvent::Cleared`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEvent {
-    Discovered(PeerDevice),
+    Discovered {
+        generation: u64,
+        peer: PeerDevice,
+    },
     Removed {
+        generation: u64,
         fullname: String,
     },
     /// Emitted when the active network changes or the system wakes from sleep
     /// so stale peers from the prior network are cleared before re-browsing.
-    Cleared,
+    Cleared {
+        generation: u64,
+    },
+}
+
+impl PeerEvent {
+    /// Returns the browser generation associated with this event.
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Discovered { generation, .. }
+            | Self::Removed { generation, .. }
+            | Self::Cleared { generation } => *generation,
+        }
+    }
 }
 
 /// Active peer registry keyed by endpoint ID, matching Swift's
@@ -404,7 +425,7 @@ pub fn encode_instance_name(endpoint_id: &[u8; 4]) -> String {
 /// endpoint ID if valid.
 pub fn decode_instance_name(service_name: &str) -> Option<String> {
     let raw = url_safe_base64_decode(service_name)?;
-    if raw.len() < 10 {
+    if raw.len() != 10 {
         return None;
     }
     if raw[0] != PCP_BYTE || raw[5..8] != SERVICE_ID_HASH {
@@ -678,7 +699,7 @@ pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
 }
 
 /// Debounce delay after a Win32 network interface notification before
-/// re-evaluating whether local IPv4 addresses changed.
+/// re-evaluating whether local interfaces changed.
 pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(1);
 
 /// Maximum total wait from the first event in a network-change burst so
@@ -688,6 +709,25 @@ pub const NETWORK_DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(2);
 /// Minimum interval between consecutive mDNS re-registrations to prevent
 /// rapid reload loops on flapping networks.
 pub const RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Initial delay before retrying a failed mDNS reload.
+pub const RELOAD_RETRY_BASE: Duration = Duration::from_secs(2);
+
+/// Maximum delay between mDNS reload retries (exponential backoff cap).
+pub const RELOAD_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Interval between local interface snapshot polls when the event-driven
+/// Win32 monitor is unavailable.
+pub const MONITOR_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Computes the capped exponential backoff delay for a failed reload attempt.
+pub fn reload_retry_delay(failures: u32) -> Duration {
+    let exponent = failures.saturating_sub(1).min(16);
+    let factor = 1u32 << exponent;
+    RELOAD_RETRY_BASE
+        .saturating_mul(factor)
+        .min(RELOAD_RETRY_MAX)
+}
 
 /// Reason why an mDNS re-registration was triggered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,36 +745,141 @@ impl ReloadReason {
     }
 }
 
-/// Returns the sorted set of active non-loopback, non-unspecified local IPv4
-/// addresses on this machine.
-pub fn active_local_ipv4s() -> BTreeSet<Ipv4Addr> {
-    let mut addrs = BTreeSet::new();
+/// Oper status of a local interface, if the platform exposes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InterfaceLinkStatus {
+    Up,
+    Down,
+    Other(u8),
+}
+
+/// Address family details recorded in a local interface snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocalInterfaceAddressKind {
+    V4 {
+        ip: Ipv4Addr,
+        netmask: Ipv4Addr,
+        prefix_len: u8,
+    },
+    V6 {
+        ip: Ipv6Addr,
+        prefix_len: u8,
+    },
+}
+
+/// One non-loopback address entry in a [`LocalInterfaceSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LocalInterfaceAddress {
+    pub interface_name: String,
+    pub interface_index: Option<u32>,
+    pub link_status: Option<InterfaceLinkStatus>,
+    pub address: LocalInterfaceAddressKind,
+}
+
+/// Sorted snapshot of all active non-loopback local interface addresses.
+pub type LocalInterfaceSnapshot = BTreeSet<LocalInterfaceAddress>;
+
+#[cfg(windows)]
+fn interface_link_statuses() -> HashMap<u32, InterfaceLinkStatus> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent, IfOperStatusUp,
+    };
+
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
+        return HashMap::new();
+    }
+    let mut statuses = HashMap::new();
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>();
+        for i in 0..count {
+            let row = &*rows.add(i);
+            let op = row.OperStatus;
+            let status = if op == IfOperStatusUp {
+                InterfaceLinkStatus::Up
+            } else if op == IfOperStatusDown
+                || op == IfOperStatusNotPresent
+                || op == IfOperStatusLowerLayerDown
+            {
+                InterfaceLinkStatus::Down
+            } else {
+                InterfaceLinkStatus::Other(op as u8)
+            };
+            statuses.insert(row.InterfaceIndex, status);
+        }
+        FreeMibTable(table as *const _);
+    }
+    statuses
+}
+
+#[cfg(not(windows))]
+fn interface_link_statuses() -> HashMap<u32, InterfaceLinkStatus> {
+    HashMap::new()
+}
+
+/// Returns a sorted snapshot of all active non-loopback local interfaces,
+/// including interface name/index, IPv4 address + netmask, IPv6 address +
+/// prefix length, and (on Windows) link oper status.
+pub fn active_local_interfaces() -> LocalInterfaceSnapshot {
+    let link_statuses = interface_link_statuses();
+    let mut snapshot = LocalInterfaceSnapshot::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if iface.is_loopback() {
                 continue;
             }
-            if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                if !v4.ip.is_unspecified() && !v4.ip.is_loopback() {
-                    addrs.insert(v4.ip);
+            let index = iface.index;
+            let link_status = index.and_then(|idx| link_statuses.get(&idx).copied());
+            let address = match iface.addr {
+                if_addrs::IfAddr::V4(v4) => {
+                    if v4.ip.is_unspecified() || v4.ip.is_loopback() {
+                        continue;
+                    }
+                    LocalInterfaceAddressKind::V4 {
+                        ip: v4.ip,
+                        netmask: v4.netmask,
+                        prefix_len: v4.prefixlen,
+                    }
                 }
-            }
+                if_addrs::IfAddr::V6(v6) => {
+                    if v6.ip.is_unspecified() || v6.ip.is_loopback() {
+                        continue;
+                    }
+                    LocalInterfaceAddressKind::V6 {
+                        ip: v6.ip,
+                        prefix_len: v6.prefixlen,
+                    }
+                }
+            };
+            snapshot.insert(LocalInterfaceAddress {
+                interface_name: iface.name,
+                interface_index: index,
+                link_status,
+                address,
+            });
         }
     }
-    addrs
+    snapshot
 }
 
-/// Returns `true` when the active local IPv4 address set changed.
-pub fn ipv4_sets_differ(previous: &BTreeSet<Ipv4Addr>, current: &BTreeSet<Ipv4Addr>) -> bool {
+/// Returns `true` when the local interface snapshot changed.
+pub fn interface_snapshots_differ(
+    previous: &LocalInterfaceSnapshot,
+    current: &LocalInterfaceSnapshot,
+) -> bool {
     previous != current
 }
 
 /// Outcome returned by [`ReloadGuard::evaluate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadDecision {
-    /// Proceed with unregistering and re-registering mDNS now.
+    /// Proceed with building a new daemon and swapping mDNS now.
     ReloadNow,
-    /// Skip because the local IPv4 set did not change.
+    /// Skip because the local interface snapshot did not change.
     SkipUnchanged,
     /// Defer until `retry_after` to enforce the minimum reload interval.
     RateLimited { retry_after: Duration },
@@ -744,15 +889,15 @@ pub enum ReloadDecision {
 /// rate-limits consecutive reloads.
 #[derive(Debug)]
 pub struct ReloadGuard {
-    last_ipv4s: BTreeSet<Ipv4Addr>,
+    last_interfaces: LocalInterfaceSnapshot,
     last_reload: Option<Instant>,
     min_interval: Duration,
 }
 
 impl ReloadGuard {
-    pub fn new(initial_ipv4s: BTreeSet<Ipv4Addr>, min_interval: Duration) -> Self {
+    pub fn new(initial_interfaces: LocalInterfaceSnapshot, min_interval: Duration) -> Self {
         Self {
-            last_ipv4s: initial_ipv4s,
+            last_interfaces: initial_interfaces,
             last_reload: None,
             min_interval,
         }
@@ -761,11 +906,11 @@ impl ReloadGuard {
     pub fn evaluate(
         &mut self,
         reason: ReloadReason,
-        current_ipv4s: BTreeSet<Ipv4Addr>,
+        current_interfaces: LocalInterfaceSnapshot,
         now: Instant,
     ) -> ReloadDecision {
         if reason == ReloadReason::NetworkChange
-            && !ipv4_sets_differ(&self.last_ipv4s, &current_ipv4s)
+            && !interface_snapshots_differ(&self.last_interfaces, &current_interfaces)
         {
             return ReloadDecision::SkipUnchanged;
         }
@@ -777,16 +922,34 @@ impl ReloadGuard {
                 };
             }
         }
-        self.last_ipv4s = current_ipv4s;
+        self.last_interfaces = current_interfaces;
+        self.last_reload = Some(now);
+        ReloadDecision::ReloadNow
+    }
+
+    /// Forces a reload for a scheduled failure retry, bypassing the
+    /// unchanged-snapshot and minimum-interval checks. Retry pacing is handled
+    /// separately by the reload worker's capped exponential backoff.
+    pub fn evaluate_retry(
+        &mut self,
+        current_interfaces: LocalInterfaceSnapshot,
+        now: Instant,
+    ) -> ReloadDecision {
+        self.last_interfaces = current_interfaces;
         self.last_reload = Some(now);
         ReloadDecision::ReloadNow
     }
 }
 
+/// Browser generation assigned to the initial daemon started by
+/// [`start_mdns`] or [`browse_peers`]. Each successful reload increments it.
+pub const INITIAL_GENERATION: u64 = 1;
+
 struct MdnsRuntime {
     daemon: Option<ServiceDaemon>,
     own_fullname: Option<String>,
     config: Option<MdnsConfig>,
+    generation: u64,
     stopped: bool,
 }
 
@@ -796,6 +959,7 @@ struct PendingReload {
     burst_started: Instant,
     due_at: Instant,
     rate_limited: bool,
+    retry_failed: bool,
 }
 
 impl PendingReload {
@@ -824,6 +988,7 @@ impl PendingReload {
                     burst_started: now,
                     due_at,
                     rate_limited: false,
+                    retry_failed: false,
                 },
                 true,
             );
@@ -836,7 +1001,7 @@ impl PendingReload {
                 reason
             };
 
-        if prev.rate_limited {
+        if prev.rate_limited || prev.retry_failed {
             return (
                 Self {
                     reason: merged_reason,
@@ -856,6 +1021,7 @@ impl PendingReload {
                 burst_started: prev.burst_started,
                 due_at,
                 rate_limited: false,
+                retry_failed: false,
             },
             false,
         )
@@ -867,6 +1033,17 @@ impl PendingReload {
             burst_started: now,
             due_at: now + retry_after,
             rate_limited: true,
+            retry_failed: false,
+        }
+    }
+
+    fn retry(reason: ReloadReason, now: Instant, delay: Duration) -> Self {
+        Self {
+            reason,
+            burst_started: now,
+            due_at: now + delay,
+            rate_limited: false,
+            retry_failed: true,
         }
     }
 }
@@ -874,6 +1051,13 @@ impl PendingReload {
 enum MonitorSignal {
     Event(ReloadReason),
     Shutdown,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorInit {
+    Ready { event_driven: bool },
+    Failed,
 }
 
 fn shutdown_daemon(daemon: ServiceDaemon, own_fullname: Option<&str>) {
@@ -897,11 +1081,7 @@ fn shutdown_daemon(daemon: ServiceDaemon, own_fullname: Option<&str>) {
     }
 }
 
-fn register_service_and_browse(
-    mdns: &ServiceDaemon,
-    config: &MdnsConfig,
-    peer_tx: Sender<PeerEvent>,
-) -> Result<String> {
+fn register_service(mdns: &ServiceDaemon, config: &MdnsConfig) -> Result<String> {
     let instance_name = encode_instance_name(&config.endpoint_id);
     let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
         .unwrap_or_default()
@@ -928,76 +1108,92 @@ fn register_service_and_browse(
         config.endpoint_info.name.as_deref().unwrap_or("")
     );
 
-    spawn_browser_thread(mdns, own_endpoint_id, Some(own_fullname.clone()), peer_tx)?;
     Ok(own_fullname)
 }
 
+/// Builds a new daemon, registers the service, and starts browsing before
+/// swapping it into the runtime. If any step fails the existing daemon stays
+/// active and the error is returned so the reload worker can retry with
+/// backoff. Only emits `PeerEvent::Cleared` after the swap succeeds.
 fn reload_mdns(
     runtime: &Arc<Mutex<MdnsRuntime>>,
     reason: ReloadReason,
     peer_tx: &Sender<PeerEvent>,
-) {
-    let (config, old_daemon, old_fullname) = {
-        let Ok(mut rt) = runtime.lock() else {
-            return;
+) -> Result<()> {
+    let config = {
+        let Ok(rt) = runtime.lock() else {
+            anyhow::bail!("mDNS runtime lock poisoned");
         };
         if rt.stopped {
-            return;
+            anyhow::bail!("mDNS runtime stopped");
         }
-        let Some(config) = rt.config.clone() else {
-            return;
-        };
-        (config, rt.daemon.take(), rt.own_fullname.take())
+        rt.config
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("mDNS runtime has no service config"))?
     };
 
     tracing::info!(
         "reloading mDNS advertisement and browse ({})",
         reason.label()
     );
+
+    let new_daemon =
+        ServiceDaemon::new().map_err(|e| anyhow::anyhow!("failed to create mDNS daemon: {e}"))?;
+    let new_fullname = match register_service(&new_daemon, &config) {
+        Ok(fullname) => fullname,
+        Err(e) => {
+            shutdown_daemon(new_daemon, None);
+            return Err(e);
+        }
+    };
+    let receiver = match new_daemon.browse(SERVICE_TYPE) {
+        Ok(receiver) => receiver,
+        Err(e) => {
+            shutdown_daemon(new_daemon, Some(&new_fullname));
+            return Err(anyhow::anyhow!("failed to start mDNS browse: {e}"));
+        }
+    };
+
+    let old = {
+        let Ok(mut rt) = runtime.lock() else {
+            shutdown_daemon(new_daemon, Some(&new_fullname));
+            anyhow::bail!("mDNS runtime lock poisoned");
+        };
+        if rt.stopped {
+            drop(rt);
+            shutdown_daemon(new_daemon, Some(&new_fullname));
+            anyhow::bail!("mDNS runtime stopped during reload");
+        }
+        let generation = rt.generation.saturating_add(1);
+        rt.generation = generation;
+        let old_daemon = rt.daemon.replace(new_daemon);
+        let old_fullname = rt.own_fullname.replace(new_fullname.clone());
+        (generation, old_daemon, old_fullname)
+    };
+    let (generation, old_daemon, old_fullname) = old;
+
+    if peer_tx
+        .blocking_send(PeerEvent::Cleared { generation })
+        .is_err()
+    {
+        tracing::warn!("peer channel closed during mDNS reload");
+    }
+
+    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
+        .unwrap_or_default()
+        .to_string();
+    spawn_browser_thread(
+        receiver,
+        own_endpoint_id,
+        Some(new_fullname),
+        peer_tx.clone(),
+        generation,
+    );
+
     if let Some(daemon) = old_daemon {
         shutdown_daemon(daemon, old_fullname.as_deref());
     }
-    if peer_tx.blocking_send(PeerEvent::Cleared).is_err() {
-        tracing::warn!("peer channel closed during mDNS reload");
-        return;
-    }
-
-    let new_daemon = match ServiceDaemon::new() {
-        Ok(daemon) => daemon,
-        Err(e) => {
-            tracing::warn!(
-                "failed to restart mDNS daemon after {}: {e}",
-                reason.label()
-            );
-            return;
-        }
-    };
-    let new_fullname = match register_service_and_browse(&new_daemon, &config, peer_tx.clone()) {
-        Ok(fullname) => fullname,
-        Err(e) => {
-            tracing::warn!(
-                "failed to re-register mDNS service after {}: {e}",
-                reason.label()
-            );
-            shutdown_daemon(new_daemon, None);
-            return;
-        }
-    };
-
-    let mut late_shutdown = None;
-    if let Ok(mut rt) = runtime.lock() {
-        if rt.stopped {
-            late_shutdown = Some((new_daemon, new_fullname));
-        } else {
-            rt.daemon = Some(new_daemon);
-            rt.own_fullname = Some(new_fullname);
-        }
-    } else {
-        late_shutdown = Some((new_daemon, new_fullname));
-    }
-    if let Some((daemon, fullname)) = late_shutdown {
-        shutdown_daemon(daemon, Some(&fullname));
-    }
+    Ok(())
 }
 
 /// Active mDNS advertisement and/or browse session.
@@ -1073,12 +1269,12 @@ impl Drop for MdnsHandle {
 }
 
 fn spawn_browser_thread(
-    mdns: &ServiceDaemon,
+    receiver: mdns_sd::Receiver<ServiceEvent>,
     own_endpoint_id: String,
     own_fullname: Option<String>,
     peer_tx: Sender<PeerEvent>,
-) -> Result<()> {
-    let receiver = mdns.browse(SERVICE_TYPE)?;
+    generation: u64,
+) {
     std::thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
             match event {
@@ -1119,7 +1315,10 @@ fn spawn_browser_thread(
                         addrs,
                         info: peer_info,
                     };
-                    if peer_tx.blocking_send(PeerEvent::Discovered(peer)).is_err() {
+                    if peer_tx
+                        .blocking_send(PeerEvent::Discovered { generation, peer })
+                        .is_err()
+                    {
                         tracing::warn!("peer channel closed, mDNS browse stopping");
                         return;
                     }
@@ -1130,7 +1329,10 @@ fn spawn_browser_thread(
                         continue;
                     }
                     if peer_tx
-                        .blocking_send(PeerEvent::Removed { fullname })
+                        .blocking_send(PeerEvent::Removed {
+                            generation,
+                            fullname,
+                        })
                         .is_err()
                     {
                         tracing::warn!("peer channel closed, mDNS browse stopping");
@@ -1141,7 +1343,6 @@ fn spawn_browser_thread(
             }
         }
     });
-    Ok(())
 }
 
 /// Starts browse-only Quick Share discovery without advertising a local service
@@ -1149,15 +1350,17 @@ fn spawn_browser_thread(
 /// commands (`--send`, `--send-text`, `--pair-with`).
 pub fn browse_peers(own_endpoint_id: [u8; 4], peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
     let mdns = ServiceDaemon::new()?;
+    let receiver = mdns.browse(SERVICE_TYPE)?;
     let own_id = std::str::from_utf8(&own_endpoint_id)
         .unwrap_or_default()
         .to_string();
-    spawn_browser_thread(&mdns, own_id, None, peer_tx)?;
+    spawn_browser_thread(receiver, own_id, None, peer_tx, INITIAL_GENERATION);
     Ok(MdnsHandle {
         runtime: Arc::new(Mutex::new(MdnsRuntime {
             daemon: Some(mdns),
             own_fullname: None,
             config: None,
+            generation: INITIAL_GENERATION,
             stopped: false,
         })),
         monitor_tx: None,
@@ -1174,26 +1377,48 @@ fn spawn_reload_worker(
     runtime: Arc<Mutex<MdnsRuntime>>,
     peer_tx: Sender<PeerEvent>,
     rx: std::sync::mpsc::Receiver<MonitorSignal>,
-    initial_ipv4s: BTreeSet<Ipv4Addr>,
+    initial_interfaces: LocalInterfaceSnapshot,
+    polling_fallback: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut guard = ReloadGuard::new(initial_ipv4s, RELOAD_MIN_INTERVAL);
+        let mut poll_snapshot = polling_fallback.then(|| initial_interfaces.clone());
+        let mut guard = ReloadGuard::new(initial_interfaces, RELOAD_MIN_INTERVAL);
         let mut pending: Option<PendingReload> = None;
+        let mut failed_retries: u32 = 0;
 
         loop {
-            let signal = match pending {
-                None => match rx.recv() {
-                    Ok(sig) => Some(sig),
-                    Err(_) => break,
-                },
+            let (signal, timed_out) = match pending {
                 Some(item) => {
                     let wait = item.due_at.saturating_duration_since(Instant::now());
                     match rx.recv_timeout(wait) {
-                        Ok(sig) => Some(sig),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Ok(sig) => (Some(sig), false),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, true),
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                None if poll_snapshot.is_some() => match rx.recv_timeout(MONITOR_POLL_INTERVAL) {
+                    Ok(sig) => (Some(sig), false),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let current = active_local_interfaces();
+                        let changed = poll_snapshot
+                            .as_ref()
+                            .is_some_and(|prev| interface_snapshots_differ(prev, &current));
+                        if changed {
+                            poll_snapshot = Some(current);
+                            (
+                                Some(MonitorSignal::Event(ReloadReason::NetworkChange)),
+                                false,
+                            )
+                        } else {
+                            (None, false)
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(sig) => (Some(sig), false),
+                    Err(_) => break,
+                },
             };
 
             match signal {
@@ -1223,27 +1448,47 @@ fn spawn_reload_worker(
                     }
                     pending = Some(next);
                 }
-                None => {
+                None if timed_out => {
                     let Some(item) = pending.take() else {
                         continue;
                     };
-                    let current_ipv4s = active_local_ipv4s();
+                    let current_interfaces = active_local_interfaces();
                     let now = Instant::now();
                     let burst_ms = now
                         .saturating_duration_since(item.burst_started)
                         .as_millis();
-                    match guard.evaluate(item.reason, current_ipv4s, now) {
+                    let decision = if item.retry_failed {
+                        guard.evaluate_retry(current_interfaces, now)
+                    } else {
+                        guard.evaluate(item.reason, current_interfaces, now)
+                    };
+                    match decision {
                         ReloadDecision::ReloadNow => {
                             tracing::debug!(
-                                "triggering mDNS reload ({}) {}ms after burst start",
+                                "triggering mDNS reload ({}) {}ms after burst start{}",
                                 item.reason.label(),
-                                burst_ms
+                                burst_ms,
+                                if item.retry_failed { " (retry)" } else { "" }
                             );
-                            reload_mdns(&runtime, item.reason, &peer_tx);
+                            match reload_mdns(&runtime, item.reason, &peer_tx) {
+                                Ok(()) => {
+                                    failed_retries = 0;
+                                }
+                                Err(e) => {
+                                    failed_retries = failed_retries.saturating_add(1);
+                                    let delay = reload_retry_delay(failed_retries);
+                                    tracing::warn!(
+                                        "mDNS reload after {} failed (attempt {failed_retries}): {e:#}; retrying in {}ms",
+                                        item.reason.label(),
+                                        delay.as_millis()
+                                    );
+                                    pending = Some(PendingReload::retry(item.reason, now, delay));
+                                }
+                            }
                         }
                         ReloadDecision::SkipUnchanged => {
                             tracing::debug!(
-                                "skipping mDNS reload (active local IPv4 set unchanged, {}ms after burst start)",
+                                "skipping mDNS reload (local interface snapshot unchanged, {}ms after burst start)",
                                 burst_ms
                             );
                         }
@@ -1256,6 +1501,7 @@ fn spawn_reload_worker(
                         }
                     }
                 }
+                None => {}
             }
         }
     })
@@ -1266,10 +1512,11 @@ fn run_win32_network_power_monitor(
     signal_tx: std::sync::mpsc::Sender<MonitorSignal>,
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
+    init_tx: std::sync::mpsc::Sender<MonitorInit>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || unsafe {
         use std::os::windows::ffi::OsStrExt;
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             CancelMibChangeNotify2, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW,
@@ -1279,11 +1526,13 @@ fn run_win32_network_power_monitor(
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-            TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, MSG,
+            GetWindowLongPtrW, IsWindow, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+            TranslateMessage, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, MSG,
             PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_APP, WM_CREATE, WM_DESTROY,
             WM_NCDESTROY, WM_POWERBROADCAST, WNDCLASSW,
         };
+
+        static CLASS_SEQ: AtomicU64 = AtomicU64::new(0);
 
         const WM_APP_SHUTDOWN: u32 = WM_APP + 30;
 
@@ -1344,12 +1593,17 @@ fn run_win32_network_power_monitor(
         }
 
         if stop_flag.load(Ordering::SeqCst) {
+            let _ = init_tx.send(MonitorInit::Failed);
             return;
         }
 
-        let wnd_tx = Box::into_raw(Box::new(signal_tx.clone()));
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class_name: Vec<u16> = std::ffi::OsStr::new("QuickDropNetPowerMonitor")
+        let class_seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let class_label = format!(
+            "QuickDropNetPowerMonitor_{}_{class_seq}",
+            std::process::id()
+        );
+        let class_name: Vec<u16> = std::ffi::OsStr::new(&class_label)
             .encode_wide()
             .chain([0])
             .collect();
@@ -1365,8 +1619,15 @@ fn run_win32_network_power_monitor(
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
         };
-        RegisterClassW(&wc);
+        if RegisterClassW(&wc) == 0 {
+            tracing::warn!("failed to register network/power monitor window class");
+            let _ = init_tx.send(MonitorInit::Failed);
+            return;
+        }
 
+        let wnd_tx = Box::into_raw(Box::new(signal_tx.clone()));
+        // A hidden top-level window (rather than a message-only HWND_MESSAGE
+        // window) is required so WM_POWERBROADCAST broadcasts reach it.
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1376,14 +1637,16 @@ fn run_win32_network_power_monitor(
             0,
             0,
             0,
-            HWND_MESSAGE,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinstance,
             wnd_tx as _,
         );
         if hwnd.is_null() {
-            tracing::warn!("failed to create network/power monitor message window");
+            tracing::warn!("failed to create network/power monitor window");
             drop(Box::from_raw(wnd_tx));
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+            let _ = init_tx.send(MonitorInit::Failed);
             return;
         }
         hwnd_slot.store(hwnd as isize, Ordering::SeqCst);
@@ -1402,6 +1665,9 @@ fn run_win32_network_power_monitor(
             tracing::warn!("NotifyIpInterfaceChange failed (status={status}); power wake monitor remains active");
             drop(Box::from_raw(cb_ctx));
         }
+        let _ = init_tx.send(MonitorInit::Ready {
+            event_driven: registered,
+        });
 
         if stop_flag.load(Ordering::SeqCst) {
             DestroyWindow(hwnd);
@@ -1413,12 +1679,18 @@ fn run_win32_network_power_monitor(
             }
         }
         hwnd_slot.store(0, Ordering::SeqCst);
+        // WM_DESTROY (triggered by WM_APP_SHUTDOWN) already destroyed the
+        // window; only destroy it here if it is still alive.
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
 
         if registered {
             // Wait for any in-flight callbacks before freeing `cb_ctx`.
             let _ = CancelMibChangeNotify2(notify_handle);
             drop(Box::from_raw(cb_ctx));
         }
+        UnregisterClassW(class_name.as_ptr(), hinstance);
     })
 }
 
@@ -1427,26 +1699,79 @@ fn run_win32_network_power_monitor(
 /// The returned [`MdnsHandle`] must be kept alive for as long as discovery
 /// should run. On Windows, a lightweight event-driven network-change and
 /// sleep/wake monitor automatically re-registers the local service when the
-/// active IPv4 address set changes or the system resumes from sleep.
+/// active local interface snapshot changes or the system resumes from sleep.
+/// If Win32 interface notifications cannot be registered, the reload worker
+/// polls the local interface snapshot instead.
 pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
     let mdns = ServiceDaemon::new()?;
-    let own_fullname = register_service_and_browse(&mdns, config, peer_tx.clone())?;
+    let own_fullname = match register_service(&mdns, config) {
+        Ok(fullname) => fullname,
+        Err(e) => {
+            shutdown_daemon(mdns, None);
+            return Err(e);
+        }
+    };
+    let receiver = match mdns.browse(SERVICE_TYPE) {
+        Ok(receiver) => receiver,
+        Err(e) => {
+            shutdown_daemon(mdns, Some(&own_fullname));
+            return Err(e.into());
+        }
+    };
+    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
+        .unwrap_or_default()
+        .to_string();
+    spawn_browser_thread(
+        receiver,
+        own_endpoint_id,
+        Some(own_fullname.clone()),
+        peer_tx.clone(),
+        INITIAL_GENERATION,
+    );
     let runtime = Arc::new(Mutex::new(MdnsRuntime {
         daemon: Some(mdns),
         own_fullname: Some(own_fullname),
         config: Some(config.clone()),
+        generation: INITIAL_GENERATION,
         stopped: false,
     }));
 
     #[cfg(windows)]
     let (monitor_tx, monitor_stop, monitor_hwnd, monitor_threads) = {
-        let initial_ipv4s = active_local_ipv4s();
+        let initial_interfaces = active_local_interfaces();
         let (tx, rx) = std::sync::mpsc::channel();
+        let (init_tx, init_rx) = std::sync::mpsc::channel();
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
-        let reload_thread = spawn_reload_worker(runtime.clone(), peer_tx, rx, initial_ipv4s);
-        let monitor_thread =
-            run_win32_network_power_monitor(tx.clone(), stop_flag.clone(), hwnd_slot.clone());
+        let monitor_thread = run_win32_network_power_monitor(
+            tx.clone(),
+            stop_flag.clone(),
+            hwnd_slot.clone(),
+            init_tx,
+        );
+        let event_driven = match init_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(MonitorInit::Ready { event_driven }) => event_driven,
+            Ok(MonitorInit::Failed) => false,
+            Err(e) => {
+                tracing::warn!(
+                    "network/power monitor init handshake failed ({e}); falling back to interface polling"
+                );
+                false
+            }
+        };
+        if !event_driven {
+            tracing::warn!(
+                "Win32 interface notifications unavailable; polling local interface snapshot every {}s",
+                MONITOR_POLL_INTERVAL.as_secs()
+            );
+        }
+        let reload_thread = spawn_reload_worker(
+            runtime.clone(),
+            peer_tx,
+            rx,
+            initial_interfaces,
+            !event_driven,
+        );
         (
             Some(tx),
             Some(stop_flag),
@@ -1505,6 +1830,10 @@ mod tests {
             url_safe_base64_encode(&[0x23, b'A', b'B', b'C', b'D', 0x00, 0x00, 0x00, 0, 0]);
         assert!(decode_instance_name(&bad_hash).is_none());
         assert!(decode_instance_name(&url_safe_base64_encode(&[0x23, 1, 2])).is_none());
+        // Extra trailing bytes must also be rejected (exact 10-byte payload).
+        let too_long =
+            url_safe_base64_encode(&[0x23, b'A', b'B', b'C', b'D', 0xFC, 0x9F, 0x5E, 0, 0, 0]);
+        assert!(decode_instance_name(&too_long).is_none());
     }
 
     #[test]
@@ -1729,37 +2058,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn ipv4_sets_differ_detects_added_removed_and_unchanged() {
-        let a: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
-        let same: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
-        let added: BTreeSet<Ipv4Addr> =
-            [Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(100, 64, 0, 1)]
-                .into_iter()
-                .collect();
-        let replaced: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(10, 0, 0, 5)].into_iter().collect();
-
-        assert!(!ipv4_sets_differ(&a, &same));
-        assert!(ipv4_sets_differ(&a, &added));
-        assert!(ipv4_sets_differ(&a, &replaced));
+    fn snapshot_v4(ip: Ipv4Addr) -> LocalInterfaceSnapshot {
+        [LocalInterfaceAddress {
+            interface_name: "Ethernet".into(),
+            interface_index: Some(12),
+            link_status: Some(InterfaceLinkStatus::Up),
+            address: LocalInterfaceAddressKind::V4 {
+                ip,
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefix_len: 24,
+            },
+        }]
+        .into_iter()
+        .collect()
     }
 
     #[test]
-    fn reload_guard_skips_unchanged_ipv4_and_rate_limits() {
-        let ip1: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
-        let ip2: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(10, 0, 0, 5)].into_iter().collect();
-        let ip3: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 43, 2)].into_iter().collect();
+    fn interface_snapshots_differ_detects_address_netmask_prefix_interface_and_link_changes() {
+        let a = snapshot_v4(Ipv4Addr::new(192, 168, 1, 10));
+        let same = snapshot_v4(Ipv4Addr::new(192, 168, 1, 10));
+        let mut added = a.clone();
+        added.extend(snapshot_v4(Ipv4Addr::new(100, 64, 0, 1)));
+        let replaced = snapshot_v4(Ipv4Addr::new(10, 0, 0, 5));
+
+        assert!(!interface_snapshots_differ(&a, &same));
+        assert!(interface_snapshots_differ(&a, &added));
+        assert!(interface_snapshots_differ(&a, &replaced));
+
+        // Netmask/prefix change on the same address must trigger a reload.
+        let changed_mask: LocalInterfaceSnapshot = [LocalInterfaceAddress {
+            interface_name: "Ethernet".into(),
+            interface_index: Some(12),
+            link_status: Some(InterfaceLinkStatus::Up),
+            address: LocalInterfaceAddressKind::V4 {
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                netmask: Ipv4Addr::new(255, 255, 0, 0),
+                prefix_len: 16,
+            },
+        }]
+        .into_iter()
+        .collect();
+        assert!(interface_snapshots_differ(&a, &changed_mask));
+
+        // Interface name/index or link status change must trigger a reload.
+        let renamed: LocalInterfaceSnapshot = [LocalInterfaceAddress {
+            interface_name: "Wi-Fi 2".into(),
+            interface_index: Some(13),
+            link_status: Some(InterfaceLinkStatus::Up),
+            address: LocalInterfaceAddressKind::V4 {
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefix_len: 24,
+            },
+        }]
+        .into_iter()
+        .collect();
+        assert!(interface_snapshots_differ(&a, &renamed));
+        let link_down: LocalInterfaceSnapshot = [LocalInterfaceAddress {
+            interface_name: "Ethernet".into(),
+            interface_index: Some(12),
+            link_status: Some(InterfaceLinkStatus::Down),
+            address: LocalInterfaceAddressKind::V4 {
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefix_len: 24,
+            },
+        }]
+        .into_iter()
+        .collect();
+        assert!(interface_snapshots_differ(&a, &link_down));
+
+        // IPv6-only changes are part of the snapshot too.
+        let mut with_v6 = a.clone();
+        with_v6.insert(LocalInterfaceAddress {
+            interface_name: "Ethernet".into(),
+            interface_index: Some(12),
+            link_status: Some(InterfaceLinkStatus::Up),
+            address: LocalInterfaceAddressKind::V6 {
+                ip: "fe80::1".parse().unwrap(),
+                prefix_len: 64,
+            },
+        });
+        assert!(interface_snapshots_differ(&a, &with_v6));
+        assert!(!interface_snapshots_differ(&with_v6, &with_v6.clone()));
+    }
+
+    #[test]
+    fn reload_guard_skips_unchanged_interfaces_and_rate_limits() {
+        let ip1 = snapshot_v4(Ipv4Addr::new(192, 168, 1, 10));
+        let ip2 = snapshot_v4(Ipv4Addr::new(10, 0, 0, 5));
+        let ip3 = snapshot_v4(Ipv4Addr::new(192, 168, 43, 2));
         let t0 = Instant::now();
 
         let mut guard = ReloadGuard::new(ip1.clone(), Duration::from_secs(3));
 
-        // Same IPv4 set -> skipped without setting last_reload.
+        // Same interface snapshot -> skipped without setting last_reload.
         assert_eq!(
             guard.evaluate(ReloadReason::NetworkChange, ip1.clone(), t0),
             ReloadDecision::SkipUnchanged
         );
 
-        // Changed IPv4 set -> reloads immediately.
+        // Changed snapshot -> reloads immediately.
         assert_eq!(
             guard.evaluate(ReloadReason::NetworkChange, ip2.clone(), t0),
             ReloadDecision::ReloadNow
@@ -1786,11 +2185,21 @@ mod tests {
             ),
             ReloadDecision::ReloadNow
         );
+
+        // Retry evaluation bypasses unchanged and rate-limit checks.
+        assert_eq!(
+            guard.evaluate_retry(ip3.clone(), t0 + Duration::from_secs(3)),
+            ReloadDecision::ReloadNow
+        );
+        assert_eq!(
+            guard.evaluate_retry(ip3.clone(), t0 + Duration::from_millis(3050)),
+            ReloadDecision::ReloadNow
+        );
     }
 
     #[test]
-    fn reload_guard_allows_system_resume_even_with_same_ipv4() {
-        let ip1: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
+    fn reload_guard_allows_system_resume_even_with_same_interfaces() {
+        let ip1 = snapshot_v4(Ipv4Addr::new(192, 168, 1, 10));
         let t0 = Instant::now();
         let mut guard = ReloadGuard::new(ip1.clone(), Duration::from_secs(3));
 
@@ -1811,6 +2220,17 @@ mod tests {
             guard.evaluate(ReloadReason::SystemResume, ip1, t0 + Duration::from_secs(3)),
             ReloadDecision::ReloadNow
         );
+    }
+
+    #[test]
+    fn reload_retry_delay_uses_capped_exponential_backoff() {
+        assert_eq!(reload_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(reload_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(reload_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(reload_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(reload_retry_delay(5), Duration::from_secs(32));
+        assert_eq!(reload_retry_delay(6), Duration::from_secs(60));
+        assert_eq!(reload_retry_delay(100), Duration::from_secs(60));
     }
 
     #[test]
@@ -2023,5 +2443,20 @@ mod tests {
         assert_eq!(held.reason, ReloadReason::SystemResume);
         assert_eq!(held.due_at, t0 + Duration::from_millis(2500));
         assert!(held.rate_limited);
+
+        // Failed reload retries hold their backoff deadline across new events.
+        let retry = PendingReload::retry(ReloadReason::NetworkChange, t0, Duration::from_secs(4));
+        assert!(retry.retry_failed);
+        assert_eq!(retry.due_at, t0 + Duration::from_secs(4));
+        let (retry_merged, is_new) = PendingReload::schedule(
+            Some(retry),
+            ReloadReason::NetworkChange,
+            t0 + Duration::from_secs(1),
+            debounce,
+            max_wait,
+        );
+        assert!(!is_new);
+        assert!(retry_merged.retry_failed);
+        assert_eq!(retry_merged.due_at, t0 + Duration::from_secs(4));
     }
 }
