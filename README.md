@@ -19,7 +19,7 @@ An unofficial community Windows client inspired by [QuickDrop](https://github.co
 | File, text & link transfers over Wi-Fi | ✅ | ✅ |
 | Two-way clipboard sync *(with QuickDrop app)* | ✅ | ❌ |
 | Mirrored Android notifications *(with QuickDrop app)* | ✅ | ❌ |
-| Works with macOS / iOS / Android QuickDrop | ✅ | ❌ *(Android ↔ Windows only)* |
+| Works with macOS / iOS / Android QuickDrop | ✅ *(files, clipboard & notifications)* | ⚠️ *(files/links only; no sync pairing)* |
 | Explorer cascading right-click send (single & multi-file) | ✅ *(up to 100 files)* | ✅ |
 | Native Rust (~5 MB binary, no Electron) | ✅ | ❌ |
 | Portable `.exe` (no installer or admin required) | ✅ | ❌ |
