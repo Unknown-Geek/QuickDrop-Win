@@ -18,7 +18,7 @@ use crate::pairing::PairingMode;
 use crate::protocol::{self, ConsentDecision, ConsentPromptRequest};
 use crate::settings::Settings;
 use crate::trust::TrustStore;
-use crate::{shortcut, storage, ui_win};
+use crate::{notify, shortcut, storage, ui_win};
 
 /// Parsed command-line options for `quickdrop-win`.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct CliOptions {
     pub pairing_mode: Option<PairingMode>,
     pub pair_with: Option<String>,
     pub pair_use_case: PairingUseCase,
-    pub send_file: Option<PathBuf>,
+    pub send_files: Vec<PathBuf>,
     pub send_text: Option<String>,
     pub target: Option<String>,
     pub no_tray: bool,
@@ -41,7 +41,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<C
         pairing_mode: None,
         pair_with: None,
         pair_use_case: PairingUseCase::ClipboardSync,
-        send_file: None,
+        send_files: Vec::new(),
         send_text: None,
         target: None,
         no_tray: false,
@@ -57,7 +57,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<C
                        --no-pair                                     Reject incoming QR pairing setup requests\n\
                        --pair-with <name_or_id>                      Initiate QR pairing with a peer (e.g. Mac)\n\
                        --use-case <clipboard_sync|notification_sync> Use case for --pair-with (default: clipboard_sync)\n\
-                       --send <path>                                 Send a file to a discovered peer and exit\n\
+                       --send <path>...                            Send one or more files to a peer and exit (without --to, pick a discovered peer)\n\
                        --send-text <text>                            Send plain text to a discovered peer and exit\n\
                        --to <name_or_id>                             Target peer name or endpoint ID for --send/--send-text\n\
                        --no-tray, --console                          Run headless in terminal (stdin prompts & terminal QR)\n\
@@ -104,10 +104,31 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<C
                 opts.pair_use_case = use_case;
             }
             "--send" => {
-                let Some(path) = iter.next() else {
-                    bail!("--send requires a file path");
-                };
-                opts.send_file = Some(PathBuf::from(path));
+                // One or more paths follow (Explorer passes every selected
+                // file); stop at the next `--flag` token.
+                match iter.peek() {
+                    Some(next) if !next.starts_with("--") => {}
+                    _ => bail!("--send requires at least one file path"),
+                }
+                while let Some(next) = iter.peek() {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    opts.send_files.push(PathBuf::from(iter.next().unwrap()));
+                }
+            }
+            other if other.starts_with("--send=") => {
+                let first = &other["--send=".len()..];
+                if first.is_empty() {
+                    bail!("--send requires at least one file path");
+                }
+                opts.send_files.push(PathBuf::from(first));
+                while let Some(next) = iter.peek() {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    opts.send_files.push(PathBuf::from(iter.next().unwrap()));
+                }
             }
             "--send-text" => {
                 let Some(text) = iter.next() else {
@@ -128,7 +149,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<C
         }
     }
 
-    let one_shot_count = usize::from(opts.send_file.is_some())
+    let one_shot_count = usize::from(!opts.send_files.is_empty())
         + usize::from(opts.send_text.is_some())
         + usize::from(opts.pair_with.is_some());
     if one_shot_count > 1 {
@@ -179,10 +200,10 @@ pub fn run() -> Result<()> {
             trust_store,
         ));
     }
-    if let Some(send_path) = opts.send_file {
+    if !opts.send_files.is_empty() {
         let rt = tokio::runtime::Runtime::new()?;
         return rt.block_on(run_send_cli(
-            SendRequest::File(send_path),
+            SendRequest::File(opts.send_files),
             opts.target,
             endpoint_id,
             hostname,
@@ -264,8 +285,113 @@ pub(crate) fn spawn_cli_consent_prompt(req: ConsentPromptRequest) {
 }
 
 enum SendRequest {
-    File(PathBuf),
+    File(Vec<PathBuf>),
     Text(String),
+}
+
+/// Browse window for an Explorer-initiated `--send` without `--to`.
+const EXPLORER_SEND_DISCOVERY_WINDOW: Duration = Duration::from_secs(3);
+
+/// Outcome of peer selection for an Explorer `--send` after discovery.
+#[derive(Debug, PartialEq, Eq)]
+enum ExplorerPeerSelection {
+    Peer(PeerDevice),
+    Picker(Vec<PeerDevice>),
+    NoPeers,
+}
+
+/// Returns the single peer immediately when it is the only one discovered so
+/// far and is trusted, allowing discovery to exit early.
+fn early_trusted_peer<F: Fn(&PeerDevice) -> bool>(
+    peers: &[PeerDevice],
+    is_trusted: F,
+) -> Option<PeerDevice> {
+    match peers {
+        [only] if is_trusted(only) => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// Picks the outcome once the discovery window expires: no peers, the single
+/// discovered peer, or a picker over all discovered peers.
+fn select_explorer_peer(peers: Vec<PeerDevice>) -> ExplorerPeerSelection {
+    match peers.len() {
+        0 => ExplorerPeerSelection::NoPeers,
+        1 => ExplorerPeerSelection::Peer(peers.into_iter().next().unwrap()),
+        _ => ExplorerPeerSelection::Picker(peers),
+    }
+}
+
+/// Discovers peers for an Explorer `--send` (no `--to`): exits early on a
+/// single trusted peer, shows the native picker when several peers are
+/// online, and shows a "no devices" dialog when none are found. Returns
+/// `Ok(None)` when the picker is canceled or no peers exist.
+async fn discover_peer_for_explorer_send(
+    endpoint_id: [u8; 4],
+    trust_store: &TrustStore,
+) -> Result<Option<PeerDevice>> {
+    let is_trusted = |peer: &PeerDevice| {
+        peer.info
+            .key_fingerprint
+            .as_deref()
+            .is_some_and(|fp| trust_store.trusted_certificate(fp).is_some())
+    };
+    let (peer_tx, mut peer_rx) = mpsc::channel(32);
+    let mdns = mdns::browse_peers(endpoint_id, peer_tx)?;
+
+    let mut registry = PeerRegistry::new();
+    let deadline = tokio::time::Instant::now() + EXPLORER_SEND_DISCOVERY_WINDOW;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), peer_rx.recv()).await {
+            Ok(Some(PeerEvent::Discovered { peer, .. })) => {
+                registry.upsert(peer);
+                let peers: Vec<PeerDevice> = registry.values().cloned().collect();
+                if let Some(peer) = early_trusted_peer(&peers, is_trusted) {
+                    mdns.shutdown();
+                    return Ok(Some(peer));
+                }
+            }
+            Ok(Some(PeerEvent::Removed { fullname, .. })) => {
+                registry.remove_by_fullname(&fullname);
+            }
+            Ok(Some(PeerEvent::Cleared { .. })) => {
+                registry.clear_peers();
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    mdns.shutdown();
+
+    let mut peers: Vec<PeerDevice> = registry.values().cloned().collect();
+    peers.sort_by(|a, b| a.info.display_name().cmp(b.info.display_name()));
+    match select_explorer_peer(peers) {
+        ExplorerPeerSelection::NoPeers => {
+            ui_win::show_message_dialog(
+                "QuickDrop",
+                "No QuickDrop devices found on your network.\n\nMake sure the other device is awake, has QuickDrop or Quick Share open, and is on the same Wi-Fi network, then try again.",
+            );
+            Ok(None)
+        }
+        ExplorerPeerSelection::Peer(peer) => Ok(Some(peer)),
+        ExplorerPeerSelection::Picker(peers) => {
+            let labels: Vec<String> = peers
+                .iter()
+                .map(|peer| {
+                    let trusted_suffix = if is_trusted(peer) { " (trusted)" } else { "" };
+                    format!(
+                        "{}{trusted_suffix} · {}",
+                        peer.info.display_name(),
+                        peer.endpoint_id
+                    )
+                })
+                .collect();
+            match ui_win::show_peer_picker_dialog("QuickDrop — Choose a device", &labels) {
+                Some(index) if index < peers.len() => Ok(Some(peers[index].clone())),
+                _ => Ok(None),
+            }
+        }
+    }
 }
 
 async fn discover_and_select_peer(
@@ -414,6 +540,11 @@ async fn run_pair_with_cli(
     Ok(())
 }
 
+struct SendOutcome {
+    peer_name: String,
+    pin: String,
+}
+
 async fn run_send_cli(
     request: SendRequest,
     target_filter: Option<String>,
@@ -422,23 +553,82 @@ async fn run_send_cli(
     identity: Arc<IdentityManager>,
     trust_store: Arc<TrustStore>,
 ) -> Result<()> {
-    let summary = match &request {
-        SendRequest::File(file_path) => {
-            if !file_path.is_file() {
-                bail!("file does not exist: {}", file_path.display());
+    // Explorer-initiated sends have no console, so confirm the outcome with
+    // a toast instead of stdout text.
+    let from_explorer = matches!(request, SendRequest::File(_)) && target_filter.is_none();
+    let file_count = match &request {
+        SendRequest::File(paths) => paths.len(),
+        SendRequest::Text(_) => 0,
+    };
+
+    let result = run_send_cli_inner(
+        request,
+        target_filter,
+        endpoint_id,
+        hostname,
+        identity,
+        trust_store,
+    )
+    .await;
+
+    if from_explorer {
+        match &result {
+            Ok(outcome) => {
+                let noun = if file_count == 1 { "file" } else { "files" };
+                notify::try_show_status_notification(
+                    "QuickDrop",
+                    &format!("Sent {file_count} {noun} to {}", outcome.peer_name),
+                    &format!("PIN {}", outcome.pin),
+                );
             }
-            file_path.display().to_string()
+            Err(e) => {
+                let message: String = format!("{e:#}").chars().take(180).collect();
+                notify::try_show_status_notification(
+                    "QuickDrop — Send failed",
+                    &message,
+                    "Check that the other device is awake and on the same network, then try again.",
+                );
+            }
+        }
+    }
+    result.map(|_| ())
+}
+
+async fn run_send_cli_inner(
+    request: SendRequest,
+    target_filter: Option<String>,
+    endpoint_id: [u8; 4],
+    hostname: String,
+    identity: Arc<IdentityManager>,
+    trust_store: Arc<TrustStore>,
+) -> Result<SendOutcome> {
+    let summary = match &request {
+        SendRequest::File(paths) => {
+            for path in paths {
+                if !path.is_file() {
+                    bail!("file does not exist: {}", path.display());
+                }
+            }
+            if paths.len() == 1 {
+                paths[0].display().to_string()
+            } else {
+                format!("{} files", paths.len())
+            }
         }
         SendRequest::Text(text) => format!("text ({} bytes)", text.len()),
     };
 
     let local_endpoint_info = EndpointInfo::new(&hostname, DeviceType::Computer);
-    let selected = discover_and_select_peer(
-        target_filter.as_deref(),
-        &format!("send {summary}"),
-        endpoint_id,
-    )
-    .await?;
+    let selected = if let Some(filter) = target_filter.as_deref() {
+        discover_and_select_peer(Some(filter), &format!("send {summary}"), endpoint_id).await?
+    } else if matches!(request, SendRequest::File(_)) {
+        discover_peer_for_explorer_send(endpoint_id, &trust_store)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("send canceled (no peer selected)"))?
+    } else {
+        discover_and_select_peer(None, &format!("send {summary}"), endpoint_id).await?
+    };
+    let peer_name = selected.info.display_name().to_string();
 
     println!(
         "Sending {summary} to {} ({})...",
@@ -446,14 +636,14 @@ async fn run_send_cli(
         selected.addr
     );
     let pin = match request {
-        SendRequest::File(file_path) => {
+        SendRequest::File(paths) => {
             let (pin, _) = protocol::send_files_any(
                 &selected.all_addrs(),
                 &endpoint_id,
                 &local_endpoint_info,
                 &identity,
                 &trust_store,
-                &[file_path],
+                &paths,
             )
             .await?;
             pin
@@ -472,7 +662,7 @@ async fn run_send_cli(
         }
     };
     println!("Transfer complete! (Session PIN was {pin})");
-    Ok(())
+    Ok(SendOutcome { peer_name, pin })
 }
 
 #[cfg(test)]
@@ -484,7 +674,7 @@ mod tests {
         let default = parse_cli_args(Vec::<String>::new()).unwrap().unwrap();
         assert_eq!(default.pairing_mode, None);
         assert!(!default.no_tray);
-        assert!(default.send_file.is_none());
+        assert!(default.send_files.is_empty());
 
         let no_pair = parse_cli_args(["--no-pair".to_string()]).unwrap().unwrap();
         assert_eq!(no_pair.pairing_mode, Some(PairingMode::Disabled));
@@ -520,9 +710,64 @@ mod tests {
         ])
         .unwrap()
         .unwrap();
-        assert_eq!(send.send_file, Some(PathBuf::from("photo.png")));
+        assert_eq!(send.send_files, vec![PathBuf::from("photo.png")]);
         assert_eq!(send.target.as_deref(), Some("Pixel"));
         assert!(send.no_tray);
+
+        // Multiple paths after a single `--send` (as Explorer passes them).
+        let multi = parse_cli_args([
+            "--send".to_string(),
+            "photo.png".to_string(),
+            "report.pdf".to_string(),
+            "notes.txt".to_string(),
+            "--to".to_string(),
+            "Pixel".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            multi.send_files,
+            vec![
+                PathBuf::from("photo.png"),
+                PathBuf::from("report.pdf"),
+                PathBuf::from("notes.txt"),
+            ]
+        );
+        assert_eq!(multi.target.as_deref(), Some("Pixel"));
+
+        // Explorer-style invocation without `--to`.
+        let explorer = parse_cli_args([
+            "--send".to_string(),
+            r"C:\Users\me\Downloads\photo.png".to_string(),
+            r"C:\Users\me\Downloads\report.pdf".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(explorer.send_files.len(), 2);
+        assert_eq!(explorer.target, None);
+
+        // Repeated `--send` flags accumulate.
+        let repeated = parse_cli_args([
+            "--send".to_string(),
+            "a.txt".to_string(),
+            "--send".to_string(),
+            "b.txt".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            repeated.send_files,
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+
+        // `--send=<path>` form, optionally followed by more paths.
+        let equals = parse_cli_args(["--send=photo.png".to_string(), "report.pdf".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            equals.send_files,
+            vec![PathBuf::from("photo.png"), PathBuf::from("report.pdf")]
+        );
 
         let send_text = parse_cli_args([
             "--send-text".to_string(),
@@ -533,7 +778,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(send_text.send_text.as_deref(), Some("hello world"));
-        assert!(send_text.send_file.is_none());
+        assert!(send_text.send_files.is_empty());
         assert_eq!(send_text.target.as_deref(), Some("Mac"));
 
         let pair_with = parse_cli_args([
@@ -559,6 +804,13 @@ mod tests {
         .is_err());
         assert!(parse_cli_args(["--use-case".to_string(), "invalid".to_string(),]).is_err());
         assert!(parse_cli_args(["--send".to_string()]).is_err());
+        assert!(parse_cli_args([
+            "--send".to_string(),
+            "--to".to_string(),
+            "Pixel".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(["--send=".to_string()]).is_err());
         assert!(parse_cli_args(["--send-text".to_string()]).is_err());
         assert!(parse_cli_args([
             "--send".to_string(),
@@ -568,5 +820,64 @@ mod tests {
         ])
         .is_err());
         assert!(parse_cli_args(["--unknown".to_string()]).is_err());
+    }
+
+    fn test_peer(name: &str, fingerprint: Option<&str>) -> PeerDevice {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        PeerDevice {
+            endpoint_id: name.to_string(),
+            fullname: format!("{name}._FC9F5ED42C8A._tcp.local."),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+            addrs: Vec::new(),
+            info: crate::model::RemoteDeviceInfo::new(
+                Some(name.to_string()),
+                None,
+                None,
+                fingerprint.is_some(),
+                fingerprint.map(str::to_string),
+                false,
+                false,
+            ),
+        }
+    }
+
+    #[test]
+    fn explorer_peer_selection_fallback_logic() {
+        let trusted = test_peer("Pixel", Some("AABBCC"));
+        let stranger = test_peer("Mac", None);
+        let is_trusted = |peer: &PeerDevice| peer.info.key_fingerprint.as_deref() == Some("aabbcc");
+
+        // A single trusted peer can be chosen immediately (early exit).
+        assert_eq!(
+            early_trusted_peer(std::slice::from_ref(&trusted), is_trusted),
+            Some(trusted.clone())
+        );
+        // A single untrusted peer must wait for the window (more may appear).
+        assert_eq!(
+            early_trusted_peer(std::slice::from_ref(&stranger), is_trusted),
+            None
+        );
+        // Multiple peers never exit early, even if one is trusted.
+        assert_eq!(
+            early_trusted_peer(&[trusted.clone(), stranger.clone()], is_trusted),
+            None
+        );
+
+        // After the window: nobody -> no-peers dialog path.
+        assert_eq!(
+            select_explorer_peer(Vec::new()),
+            ExplorerPeerSelection::NoPeers
+        );
+        // Exactly one peer (trusted or not) is used directly.
+        assert_eq!(
+            select_explorer_peer(vec![stranger.clone()]),
+            ExplorerPeerSelection::Peer(stranger.clone())
+        );
+        // Several peers fall back to the picker with all of them.
+        assert_eq!(
+            select_explorer_peer(vec![trusted.clone(), stranger.clone()]),
+            ExplorerPeerSelection::Picker(vec![trusted, stranger])
+        );
     }
 }

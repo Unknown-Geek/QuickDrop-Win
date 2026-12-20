@@ -38,6 +38,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "startupicon"; Description: "Start QuickDrop automatically when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "explorersend"; Description: "Add ""Send with QuickDrop"" to the Explorer file context menu and SendTo menu"; GroupDescription: "Explorer integration:"
 
 [Files]
 Source: "..\target\release\quickdrop-win.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,6 +49,12 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "QuickDrop for Windows"
 Name: "{autodesktop}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: desktopicon
 Name: "{userstartup}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: startupicon
+Name: "{userappdata}\Microsoft\Windows\SendTo\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; Parameters: "--send"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "Send with QuickDrop"; Tasks: explorersend
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: ""; ValueData: "Send with QuickDrop"; Flags: uninsdeletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\quickdrop-win.exe"; Flags: uninsdeletevalue; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quickdrop-win.exe"" --send ""%1"""; Flags: uninsdeletekey; Tasks: explorersend
 
 [Run]
 Filename: "{app}\quickdrop-win.exe"; Description: "{cm:LaunchProgram,QuickDrop}"; Flags: nowait postinstall skipifsilent
