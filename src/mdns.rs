@@ -11,7 +11,7 @@
 //!   - `qd_caps`: comma-separated capabilities (`nsync1`, `cliprecv1`)
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::Path;
 use std::time::Duration;
 
@@ -54,7 +54,19 @@ pub struct PeerDevice {
     pub endpoint_id: String,
     pub fullname: String,
     pub addr: SocketAddr,
+    pub addrs: Vec<SocketAddr>,
     pub info: RemoteDeviceInfo,
+}
+
+impl PeerDevice {
+    /// Returns all candidate socket addresses in preference order.
+    pub fn all_addrs(&self) -> Vec<SocketAddr> {
+        if self.addrs.is_empty() {
+            vec![self.addr]
+        } else {
+            self.addrs.clone()
+        }
+    }
 }
 
 /// Discovery events forwarded from the mDNS background thread to `main.rs`.
@@ -70,6 +82,17 @@ pub enum PeerEvent {
 #[derive(Debug, Default)]
 pub struct PeerRegistry {
     peers: HashMap<String, PeerDevice>,
+    /// Last authenticated inbound IP (preserving IPv6 `scope_id`) per key fingerprint.
+    observed_addrs: HashMap<String, Vec<SocketAddr>>,
+    /// Last outbound address that connected successfully per key fingerprint.
+    preferred_addrs: HashMap<String, SocketAddr>,
+}
+
+fn with_port(addr: SocketAddr, port: u16) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(*v4.ip()), port),
+        SocketAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), port, 0, v6.scope_id())),
+    }
 }
 
 #[allow(dead_code)] // Lookup helpers are used by outbound sync in Step 5.
@@ -78,9 +101,74 @@ impl PeerRegistry {
         Self::default()
     }
 
-    /// Inserts or replaces a peer keyed by its 4-character endpoint ID.
-    pub fn upsert(&mut self, peer: PeerDevice) -> Option<PeerDevice> {
+    /// Inserts or replaces a peer keyed by its 4-character endpoint ID,
+    /// preserving any authenticated inbound fallback addresses and last
+    /// working outbound address for the same key fingerprint.
+    pub fn upsert(&mut self, mut peer: PeerDevice) -> Option<PeerDevice> {
+        let port = peer.addr.port();
+        if peer.addrs.is_empty() {
+            peer.addrs.push(peer.addr);
+        }
+        if let Some(fp) = normalize_fingerprint(peer.info.key_fingerprint.as_deref()) {
+            if let Some(observed) = self.observed_addrs.get(&fp) {
+                for obs in observed {
+                    let candidate = with_port(*obs, port);
+                    if !peer.addrs.contains(&candidate) {
+                        peer.addrs.push(candidate);
+                    }
+                }
+            }
+            if let Some(preferred) = self.preferred_addrs.get(&fp) {
+                let candidate = with_port(*preferred, port);
+                if let Some(pos) = peer.addrs.iter().position(|a| *a == candidate) {
+                    peer.addrs.remove(pos);
+                    peer.addrs.insert(0, candidate);
+                    peer.addr = candidate;
+                }
+            }
+        }
         self.peers.insert(peer.endpoint_id.clone(), peer)
+    }
+
+    /// Records an inbound address from a cryptographically authenticated peer
+    /// (preserving Windows IPv6 link-local `scope_id`) so outbound sync can
+    /// fall back to it even when mDNS omits the AAAA record.
+    pub fn record_observed_addr(&mut self, fingerprint: &str, remote: SocketAddr) {
+        let Some(fp) = normalize_fingerprint(Some(fingerprint)) else {
+            return;
+        };
+        let stored = with_port(remote, 0);
+        let entry = self.observed_addrs.entry(fp.clone()).or_default();
+        if !entry.contains(&stored) {
+            entry.push(stored);
+        }
+        for peer in self.peers.values_mut() {
+            if peer.info.key_fingerprint.as_deref() == Some(fp.as_str()) {
+                let candidate = with_port(remote, peer.addr.port());
+                if !peer.addrs.contains(&candidate) {
+                    peer.addrs.push(candidate);
+                }
+            }
+        }
+    }
+
+    /// Promotes a confirmed working outbound address to the front of matching
+    /// peer entries so subsequent transfers avoid waiting on dead addresses.
+    pub fn promote_working_addr(&mut self, fingerprint: &str, working: SocketAddr) {
+        let Some(fp) = normalize_fingerprint(Some(fingerprint)) else {
+            return;
+        };
+        self.preferred_addrs.insert(fp.clone(), working);
+        for peer in self.peers.values_mut() {
+            if peer.info.key_fingerprint.as_deref() == Some(fp.as_str()) {
+                let candidate = with_port(working, peer.addr.port());
+                if let Some(pos) = peer.addrs.iter().position(|a| *a == candidate) {
+                    peer.addrs.remove(pos);
+                }
+                peer.addrs.insert(0, candidate);
+                peer.addr = candidate;
+            }
+        }
     }
 
     /// Removes the peer matching `fullname`, ignoring stale removals whose
@@ -341,10 +429,68 @@ pub fn parse_peer_info(
     })
 }
 
-/// Picks the preferred non-loopback address (IPv4 first, then non-link-local
-/// IPv6, then any remaining non-loopback IPv6), matching
-/// `NearbyBonjourServiceResolver.swift`.
-pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
+fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn ipv4_same_subnet(a: Ipv4Addr, b: Ipv4Addr, netmask: Ipv4Addr) -> bool {
+    let m = u32::from(netmask);
+    (u32::from(a) & m) == (u32::from(b) & m)
+}
+
+/// Returns non-loopback candidate socket addresses in preference order (IPv4
+/// non-link-local, IPv4 link-local, IPv6 non-link-local, then IPv6 link-local
+/// expanded with local interface scope IDs so Windows can connect to `fe80::`
+/// peers directly).
+pub fn ordered_candidate_addrs(addrs: &HashSet<IpAddr>, port: u16) -> Vec<SocketAddr> {
+    let peer_v4s: Vec<Ipv4Addr> = addrs
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if !v4.is_loopback() => Some(*v4),
+            _ => None,
+        })
+        .collect();
+
+    let mut matching_ifaces: Vec<u32> = Vec::new();
+    let mut other_ifaces: Vec<u32> = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            let Some(index) = iface.index else {
+                continue;
+            };
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                let same_subnet = peer_v4s
+                    .iter()
+                    .any(|p| ipv4_same_subnet(*p, v4.ip, v4.netmask));
+                if same_subnet {
+                    if !matching_ifaces.contains(&index) {
+                        matching_ifaces.push(index);
+                    }
+                    continue;
+                }
+            }
+            if !other_ifaces.contains(&index) && !matching_ifaces.contains(&index) {
+                other_ifaces.push(index);
+            }
+        }
+    }
+    matching_ifaces.sort_unstable();
+    other_ifaces.sort_unstable();
+    other_ifaces.retain(|idx| !matching_ifaces.contains(idx));
+    let mut scope_ids = matching_ifaces;
+    scope_ids.extend(other_ifaces);
+
+    candidate_addrs_with_scopes(addrs, port, &scope_ids)
+}
+
+fn candidate_addrs_with_scopes(
+    addrs: &HashSet<IpAddr>,
+    port: u16,
+    scope_ids: &[u32],
+) -> Vec<SocketAddr> {
     let mut candidates: Vec<IpAddr> = addrs
         .iter()
         .copied()
@@ -354,11 +500,38 @@ pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
         let is_ipv6 = !ip.is_ipv4();
         let is_link_local = match ip {
             IpAddr::V4(v4) => v4.is_link_local(),
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+            IpAddr::V6(v6) => is_ipv6_link_local(*v6),
         };
         (is_ipv6, is_link_local, ip.to_string())
     });
-    candidates.into_iter().next()
+
+    let mut out = Vec::new();
+    for ip in candidates {
+        match ip {
+            IpAddr::V4(v4) => out.push(SocketAddr::new(IpAddr::V4(v4), port)),
+            IpAddr::V6(v6) if is_ipv6_link_local(v6) && !scope_ids.is_empty() => {
+                for scope_id in scope_ids {
+                    let sa = SocketAddr::V6(SocketAddrV6::new(v6, port, 0, *scope_id));
+                    if !out.contains(&sa) {
+                        out.push(sa);
+                    }
+                }
+            }
+            IpAddr::V6(v6) => out.push(SocketAddr::V6(SocketAddrV6::new(v6, port, 0, 0))),
+        }
+    }
+    out
+}
+
+/// Picks the preferred non-loopback address (IPv4 first, then non-link-local
+/// IPv6, then any remaining non-loopback IPv6), matching
+/// `NearbyBonjourServiceResolver.swift`.
+#[cfg(test)]
+pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
+    candidate_addrs_with_scopes(addrs, 0, &[])
+        .into_iter()
+        .next()
+        .map(|sa| sa.ip())
 }
 
 /// Active mDNS advertisement and/or browse session.
@@ -432,7 +605,8 @@ fn spawn_browser_thread(
                     if endpoint_id == own_endpoint_id {
                         continue;
                     }
-                    let Some(ip) = select_preferred_address(info.get_addresses()) else {
+                    let addrs = ordered_candidate_addrs(info.get_addresses(), info.get_port());
+                    let Some(primary_addr) = addrs.first().copied() else {
                         tracing::debug!("peer {fullname} has no non-loopback address, skipping");
                         continue;
                     };
@@ -451,7 +625,8 @@ fn spawn_browser_thread(
                     let peer = PeerDevice {
                         endpoint_id,
                         fullname,
-                        addr: SocketAddr::new(ip, info.get_port()),
+                        addr: primary_addr,
+                        addrs,
                         info: peer_info,
                     };
                     if peer_tx.blocking_send(PeerEvent::Discovered(peer)).is_err() {
@@ -616,6 +791,10 @@ mod tests {
             endpoint_id: id.to_string(),
             fullname: fullname.to_string(),
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), port),
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                port,
+            )],
             info: RemoteDeviceInfo::new(
                 Some("Pixel".into()),
                 Some(DeviceType::Phone),
@@ -686,6 +865,73 @@ mod tests {
         assert_eq!(select_preferred_address(&addrs), Some(v6_global));
         addrs.insert(v4);
         assert_eq!(select_preferred_address(&addrs), Some(v4));
+
+        // Link-local IPv6 expands with scope IDs after IPv4 and global IPv6.
+        let ordered = candidate_addrs_with_scopes(&addrs, 45399, &[20, 7]);
+        assert_eq!(ordered[0], SocketAddr::new(v4, 45399));
+        assert_eq!(ordered[1], SocketAddr::new(v6_global, 45399));
+        assert_eq!(
+            ordered[2],
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 45399, 0, 20))
+        );
+        assert_eq!(
+            ordered[3],
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 45399, 0, 7))
+        );
+    }
+
+    #[test]
+    fn peer_registry_preserves_observed_and_promotes_working_addr() {
+        let mut registry = PeerRegistry::new();
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12)), 45399);
+        let v6_in = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::8028:bdff:fede:57c9".parse().unwrap(),
+            38318,
+            0,
+            20,
+        ));
+        let v6_target = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::8028:bdff:fede:57c9".parse().unwrap(),
+            45399,
+            0,
+            20,
+        ));
+        let make_peer = || PeerDevice {
+            endpoint_id: "J5nP".into(),
+            fullname: "p._FC9F5ED42C8A._tcp.local.".into(),
+            addr: v4,
+            addrs: vec![v4],
+            info: RemoteDeviceInfo::new(
+                Some("Shravan".into()),
+                Some(DeviceType::Phone),
+                Some("J5nP".into()),
+                true,
+                Some("5aef59a48dff".into()),
+                true,
+                true,
+            ),
+        };
+        registry.upsert(make_peer());
+        registry.record_observed_addr("5aef59a48dff", v6_in);
+        assert_eq!(
+            registry.get("J5nP").unwrap().all_addrs(),
+            vec![v4, v6_target]
+        );
+
+        registry.promote_working_addr("5aef59a48dff", v6_target);
+        assert_eq!(registry.get("J5nP").unwrap().addr, v6_target);
+        assert_eq!(
+            registry.get("J5nP").unwrap().all_addrs(),
+            vec![v6_target, v4]
+        );
+
+        // Subsequent mDNS re-announce preserves both the observed fallback and preferred order.
+        registry.upsert(make_peer());
+        assert_eq!(registry.get("J5nP").unwrap().addr, v6_target);
+        assert_eq!(
+            registry.get("J5nP").unwrap().all_addrs(),
+            vec![v6_target, v4]
+        );
     }
 
     #[test]

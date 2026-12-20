@@ -2231,6 +2231,7 @@ dependencies = [
  "dirs",
  "hkdf",
  "hmac",
+ "if-addrs",
  "mdns-sd",
  "p256",
  "prost",

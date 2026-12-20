@@ -414,8 +414,8 @@ async fn run_pair_with_cli(
         selected.info.display_name(),
         selected.addr
     );
-    protocol::send_pairing_setup(
-        selected.addr,
+    protocol::send_pairing_setup_any(
+        &selected.all_addrs(),
         &endpoint_id,
         &local_endpoint_info,
         &identity,
@@ -433,8 +433,8 @@ async fn run_pair_with_cli(
         bail!("pairing canceled (empty URI)");
     }
 
-    protocol::send_pairing_confirmation(
-        selected.addr,
+    protocol::send_pairing_confirmation_any(
+        &selected.all_addrs(),
         &endpoint_id,
         &local_endpoint_info,
         &identity,
@@ -485,26 +485,28 @@ async fn run_send_cli(
     );
     let pin = match request {
         SendRequest::File(file_path) => {
-            protocol::send_files(
-                selected.addr,
+            let (pin, _) = protocol::send_files_any(
+                &selected.all_addrs(),
                 &endpoint_id,
                 &local_endpoint_info,
                 &identity,
                 &trust_store,
                 &[file_path],
             )
-            .await?
+            .await?;
+            pin
         }
         SendRequest::Text(text) => {
-            protocol::send_text(
-                selected.addr,
+            let (pin, _) = protocol::send_text_any(
+                &selected.all_addrs(),
                 &endpoint_id,
                 &local_endpoint_info,
                 &identity,
                 &trust_store,
                 &text,
             )
-            .await?
+            .await?;
+            pin
         }
     };
     println!("Transfer complete! (Session PIN was {pin})");
@@ -680,11 +682,12 @@ async fn run_daemon(
             match event {
                 mdns::PeerEvent::Discovered(peer) => {
                     tracing::info!(
-                        "discovered peer: {} (id={}) type={:?} addr={} quickdrop={} kid={:?} nsync={} cliprecv={}",
+                        "discovered peer: {} (id={}) type={:?} addr={} addrs={:?} quickdrop={} kid={:?} nsync={} cliprecv={}",
                         peer.info.display_name(),
                         peer.endpoint_id,
                         peer.info.device_type,
                         peer.addr,
+                        peer.addrs,
                         peer.info.is_quickdrop_peer,
                         peer.info.key_fingerprint,
                         peer.info.supports_notification_sync,
@@ -849,10 +852,11 @@ async fn run_daemon(
                         let id_send = identity_cmd.clone();
                         let trust_send = trust_cmd.clone();
                         let ep_send = ep_info_cmd.clone();
+                        let peers_send = peers_cmd.clone();
                         tokio::spawn(async move {
                             let name = peer.info.display_name().to_string();
-                            match protocol::send_files(
-                                peer.addr,
+                            match protocol::send_files_any(
+                                &peer.all_addrs(),
                                 &endpoint_id,
                                 &ep_send,
                                 &id_send,
@@ -861,8 +865,17 @@ async fn run_daemon(
                             )
                             .await
                             {
-                                Ok(pin) => {
-                                    tracing::info!("sent {} to {name} (PIN {pin})", path.display());
+                                Ok((pin, working_addr)) => {
+                                    if let Some(fp) = peer.info.key_fingerprint.as_deref() {
+                                        peers_send
+                                            .write()
+                                            .await
+                                            .promote_working_addr(fp, working_addr);
+                                    }
+                                    tracing::info!(
+                                        "sent {} to {name} ({working_addr}, PIN {pin})",
+                                        path.display()
+                                    );
                                     notify::try_show_status_notification(
                                         "File sent",
                                         &format!("Sent to {name}"),
@@ -923,9 +936,23 @@ async fn run_daemon(
                     save_dir: save_dir.clone(),
                     consent_tx: consent_tx.clone(),
                 };
+                let peers_for_conn = peers.clone();
                 tokio::spawn(async move {
-                    match protocol::handle_connection(stream, identity, trust_store, session_cfg).await {
-                        Ok(Some(IncomingEvent::ClipboardText { text, sender_name })) => {
+                    let (outcome, auth_fp) = match protocol::handle_connection_tracked(stream, identity, trust_store, session_cfg).await {
+                        Ok(res) => res,
+                        Err(e) => {
+                            tracing::error!("connection error: {e:#}");
+                            return;
+                        }
+                    };
+                    if let Some(fp) = auth_fp {
+                        peers_for_conn
+                            .write()
+                            .await
+                            .record_observed_addr(&fp, remote);
+                    }
+                    match outcome {
+                        Some(IncomingEvent::ClipboardText { text, sender_name }) => {
                             tracing::info!(
                                 "incoming clipboard/text from {sender_name} ({} bytes)",
                                 text.len()
@@ -936,7 +963,7 @@ async fn run_daemon(
                                 notify::try_show_clipboard_notification(&text, Some(&sender_name));
                             }
                         }
-                        Ok(Some(IncomingEvent::Url { url, sender_name })) => {
+                        Some(IncomingEvent::Url { url, sender_name }) => {
                             tracing::info!("incoming URL from {sender_name}: {url}");
                             if transfer::is_safe_url(&url) {
                                 if let Err(e) = transfer::open_with_shell(&url) {
@@ -951,7 +978,7 @@ async fn run_daemon(
                                 tracing::warn!("blocked unsafe URL scheme from {sender_name}: {url}");
                             }
                         }
-                        Ok(Some(IncomingEvent::WifiCredentials { ssid, password, sender_name })) => {
+                        Some(IncomingEvent::WifiCredentials { ssid, password, sender_name }) => {
                             tracing::info!("incoming Wi-Fi credentials from {sender_name} for SSID {ssid:?}");
                             if !password.is_empty() {
                                 if let Err(e) = clipboard_manager.apply_remote_text(&password) {
@@ -964,7 +991,7 @@ async fn run_daemon(
                                 "Password copied to clipboard",
                             );
                         }
-                        Ok(Some(IncomingEvent::Notification { metadata, sender_name })) => {
+                        Some(IncomingEvent::Notification { metadata, sender_name }) => {
                             let formatted =
                                 notify::format_mirrored_notification(&metadata, Some(&sender_name));
                             let should_show = notification_dedup
@@ -986,14 +1013,14 @@ async fn run_daemon(
                                 );
                             }
                         }
-                        Ok(Some(IncomingEvent::PairingQrReady {
+                        Some(IncomingEvent::PairingQrReady {
                             session_id,
                             device_name,
                             fingerprint,
                             pin_code,
                             use_case,
                             uri,
-                        })) => {
+                        }) => {
                             tracing::info!(
                                 "opening QR pairing prompt for {device_name} ({fingerprint}, {}, PIN {pin_code})",
                                 use_case.raw_value()
@@ -1046,7 +1073,11 @@ async fn run_daemon(
                                 println!("\nURI: {uri}\n=================================\n");
                             }
                         }
-                        Ok(Some(IncomingEvent::PairingConfirmed { device_name, fingerprint, use_case })) => {
+                        Some(IncomingEvent::PairingConfirmed { device_name, fingerprint, use_case }) => {
+                            peers_for_conn
+                                .write()
+                                .await
+                                .record_observed_addr(&fingerprint, remote);
                             if let Some((_, handle)) =
                                 active_qr_conn.lock().ok().and_then(|mut slot| slot.take())
                             {
@@ -1072,10 +1103,10 @@ async fn run_daemon(
                                 );
                             }
                         }
-                        Ok(Some(IncomingEvent::PairingFailed {
+                        Some(IncomingEvent::PairingFailed {
                             device_name,
                             reason,
-                        })) => {
+                        }) => {
                             if let Some((_, handle)) =
                                 active_qr_conn.lock().ok().and_then(|mut slot| slot.take())
                             {
@@ -1088,7 +1119,7 @@ async fn run_daemon(
                                 reason,
                             );
                         }
-                        Ok(Some(IncomingEvent::FileTransferComplete { sender_name, saved_files })) => {
+                        Some(IncomingEvent::FileTransferComplete { sender_name, saved_files }) => {
                             let summary = if saved_files.len() == 1 {
                                 saved_files[0]
                                     .file_name()
@@ -1109,10 +1140,9 @@ async fn run_daemon(
                                 &summary,
                             );
                         }
-                        Ok(None) => {
+                        None => {
                             tracing::debug!("connection finished without a decoded event");
                         }
-                        Err(e) => tracing::error!("connection error: {e:#}"),
                     }
                 });
             }

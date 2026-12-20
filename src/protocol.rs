@@ -52,6 +52,36 @@ use crate::trust::TrustStore;
 /// How long to wait for the user to accept or decline an incoming transfer.
 pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Per-address TCP connect timeout used when falling back across a peer's
+/// advertised IPv4 and IPv6 addresses (avoids Windows' 21-second SYN stall).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Connects to the first reachable address in `addrs` using [`CONNECT_TIMEOUT`]
+/// per candidate, returning both the connected stream and winning address.
+pub async fn connect_any_with_addr(addrs: &[SocketAddr]) -> Result<(TcpStream, SocketAddr)> {
+    if addrs.is_empty() {
+        bail!("no candidate addresses available for peer");
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for addr in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok((stream, *addr)),
+            Ok(Err(e)) => {
+                tracing::debug!("TCP connect to {addr} failed: {e}");
+                last_err = Some(e.into());
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "TCP connect to {addr} timed out after {}ms",
+                    CONNECT_TIMEOUT.as_millis()
+                );
+                last_err = Some(anyhow::anyhow!("connection to {addr} timed out"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to connect to peer")))
+}
+
 /// Consent decision returned by the tray UI or CLI prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsentDecision {
@@ -125,26 +155,46 @@ pub enum IncomingEvent {
     },
 }
 
-/// Handles one inbound Quick Share TCP connection.
-pub async fn handle_connection(
+/// Handles one inbound Quick Share TCP connection and also returns the
+/// cryptographically authenticated peer key fingerprint (if any), allowing the
+/// daemon to remember the peer's reachable inbound address (e.g. IPv6 link-local).
+pub async fn handle_connection_tracked(
     stream: TcpStream,
     identity: Arc<IdentityManager>,
     trust_store: Arc<TrustStore>,
     config: SessionConfig,
-) -> Result<Option<IncomingEvent>> {
-    handle_session(stream, &identity, &trust_store, &config).await
+) -> Result<(Option<IncomingEvent>, Option<String>)> {
+    let mut auth_fp = None;
+    let event =
+        handle_session_inner(stream, &identity, &trust_store, &config, &mut auth_fp).await?;
+    Ok((event, auth_fp))
 }
 
-/// Generic session handler used by both `TcpStream` connections and in-memory
-/// duplex integration tests.
+/// Generic session handler used by in-memory duplex integration tests.
+#[cfg(test)]
 pub async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     identity: &IdentityManager,
     trust_store: &TrustStore,
     config: &SessionConfig,
 ) -> Result<Option<IncomingEvent>> {
+    let mut _auth_fp = None;
+    handle_session_inner(stream, identity, trust_store, config, &mut _auth_fp).await
+}
+
+async fn handle_session_inner<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    identity: &IdentityManager,
+    trust_store: &TrustStore,
+    config: &SessionConfig,
+    auth_fp_out: &mut Option<String>,
+) -> Result<Option<IncomingEvent>> {
     let mut session = InboundSession::new(stream);
     let outcome = session.accept(identity, trust_store).await?;
+
+    if session.is_authenticated() {
+        *auth_fp_out = peer_fingerprint_hex(session.peer_certificate());
+    }
 
     let device_info = session.remote_device_info().cloned();
     let device_name = device_info
@@ -936,17 +986,19 @@ pub fn build_remote_copy_introduction(text: &str, payload_id: i64) -> SharingFra
     }
 }
 
-/// Sends one or more files over TCP using Quick Share's 512 KiB `FILE` chunking.
-pub async fn send_files(
-    addr: SocketAddr,
+/// Connects to the first reachable address in `addrs` and sends one or more
+/// files using Quick Share's 512 KiB `FILE` chunking, returning
+/// `(pin, connected_addr)`.
+pub async fn send_files_any(
+    addrs: &[SocketAddr],
     local_endpoint_id: &[u8],
     local_endpoint_info: &EndpointInfo,
     identity: &IdentityManager,
     trust_store: &TrustStore,
     paths: &[PathBuf],
-) -> Result<String> {
-    let stream = TcpStream::connect(addr).await?;
-    send_files_stream(
+) -> Result<(String, SocketAddr)> {
+    let (stream, connected_addr) = connect_any_with_addr(addrs).await?;
+    let pin = send_files_stream(
         stream,
         local_endpoint_id,
         local_endpoint_info,
@@ -954,7 +1006,8 @@ pub async fn send_files(
         trust_store,
         paths,
     )
-    .await
+    .await?;
+    Ok((pin, connected_addr))
 }
 
 /// Sends one or more files over `stream` and returns the session PIN code.
@@ -1105,17 +1158,18 @@ pub async fn send_files_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(pin)
 }
 
-/// Connects over TCP and sends plain text (non-`REMOTE_COPY`), returning the session PIN.
-pub async fn send_text(
-    addr: SocketAddr,
+/// Connects to the first reachable address in `addrs` and sends plain text
+/// (non-`REMOTE_COPY`), returning `(pin, connected_addr)`.
+pub async fn send_text_any(
+    addrs: &[SocketAddr],
     local_endpoint_id: &[u8],
     local_endpoint_info: &EndpointInfo,
     identity: &IdentityManager,
     trust_store: &TrustStore,
     text: &str,
-) -> Result<String> {
-    let stream = TcpStream::connect(addr).await?;
-    send_text_stream(
+) -> Result<(String, SocketAddr)> {
+    let (stream, connected_addr) = connect_any_with_addr(addrs).await?;
+    let pin = send_text_stream(
         stream,
         local_endpoint_id,
         local_endpoint_info,
@@ -1123,7 +1177,8 @@ pub async fn send_text(
         trust_store,
         text,
     )
-    .await
+    .await?;
+    Ok((pin, connected_addr))
 }
 
 /// Sends plain text (non-`REMOTE_COPY`) over `stream` and returns the session PIN.
@@ -1175,18 +1230,18 @@ pub async fn send_text_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(pin)
 }
 
-/// Connects over TCP and sends `text` as an authenticated `REMOTE_COPY`
-/// clipboard transfer to a trusted peer.
-pub async fn send_clipboard_sync(
-    addr: SocketAddr,
+/// Connects to the first reachable address in `addrs` and sends `text` as an
+/// authenticated `REMOTE_COPY` clipboard transfer, returning the winning address.
+pub async fn send_clipboard_sync_any(
+    addrs: &[SocketAddr],
     local_endpoint_id: &[u8],
     local_endpoint_info: &EndpointInfo,
     identity: &IdentityManager,
     trust_store: &TrustStore,
     target_fingerprint: &str,
     text: &str,
-) -> Result<()> {
-    let stream = TcpStream::connect(addr).await?;
+) -> Result<SocketAddr> {
+    let (stream, connected_addr) = connect_any_with_addr(addrs).await?;
     send_clipboard_sync_stream(
         stream,
         local_endpoint_id,
@@ -1196,7 +1251,8 @@ pub async fn send_clipboard_sync(
         target_fingerprint,
         text,
     )
-    .await
+    .await?;
+    Ok(connected_addr)
 }
 
 pub async fn send_clipboard_sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1235,16 +1291,17 @@ pub async fn send_clipboard_sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Connects over TCP and initiates an outbound `PairingMetadata` setup request.
-pub async fn send_pairing_setup(
-    addr: SocketAddr,
+/// Connects to the first reachable address in `addrs` and initiates an outbound
+/// `PairingMetadata` setup request.
+pub async fn send_pairing_setup_any(
+    addrs: &[SocketAddr],
     local_endpoint_id: &[u8],
     local_endpoint_info: &EndpointInfo,
     identity: &IdentityManager,
     trust_store: &TrustStore,
     use_case: PairingUseCase,
 ) -> Result<()> {
-    let stream = TcpStream::connect(addr).await?;
+    let (stream, _) = connect_any_with_addr(addrs).await?;
     send_pairing_setup_stream(
         stream,
         local_endpoint_id,
@@ -1282,10 +1339,10 @@ pub async fn send_pairing_setup_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Connects over TCP and sends an outbound `PairingMetadata` confirmation after
-/// scanning/pasting a receiver's pairing QR URI.
-pub async fn send_pairing_confirmation(
-    addr: SocketAddr,
+/// Connects to the first reachable address in `addrs` and sends an outbound
+/// `PairingMetadata` confirmation after scanning/pasting a receiver's QR URI.
+pub async fn send_pairing_confirmation_any(
+    addrs: &[SocketAddr],
     local_endpoint_id: &[u8],
     local_endpoint_info: &EndpointInfo,
     identity: &IdentityManager,
@@ -1293,7 +1350,7 @@ pub async fn send_pairing_confirmation(
     receiver_device: RemoteDeviceInfo,
     qr_uri: &str,
 ) -> Result<()> {
-    let stream = TcpStream::connect(addr).await?;
+    let (stream, _) = connect_any_with_addr(addrs).await?;
     send_pairing_confirmation_stream(
         stream,
         local_endpoint_id,
@@ -2020,6 +2077,23 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connect_any_falls_back_to_reachable_loopback_listener() {
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move { live_listener.accept().await.unwrap() });
+        let (_stream, connected) = connect_any_with_addr(&[dead_addr, live_addr])
+            .await
+            .unwrap();
+        assert_eq!(connected, live_addr);
+        let _ = accept_task.await.unwrap();
     }
 
     #[tokio::test]

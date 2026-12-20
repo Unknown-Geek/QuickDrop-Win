@@ -35,6 +35,7 @@ pub struct ClipboardSyncTarget {
     pub endpoint_id: String,
     pub display_name: String,
     pub addr: SocketAddr,
+    pub addrs: Vec<SocketAddr>,
     pub fingerprint: String,
 }
 
@@ -74,6 +75,7 @@ pub fn select_clipboard_targets(
             endpoint_id: peer.endpoint_id.clone(),
             display_name: peer.info.display_name().to_string(),
             addr: peer.addr,
+            addrs: peer.all_addrs(),
             fingerprint: fingerprint.to_string(),
         });
     }
@@ -194,8 +196,8 @@ impl ClipboardSyncCoordinator {
             );
             let result = tokio::time::timeout(
                 CLIPBOARD_TRANSFER_TIMEOUT,
-                protocol::send_clipboard_sync(
-                    target.addr,
+                protocol::send_clipboard_sync_any(
+                    &target.addrs,
                     &coordinator.local_endpoint_id,
                     &endpoint_info,
                     &coordinator.identity,
@@ -207,8 +209,16 @@ impl ClipboardSyncCoordinator {
             .await;
 
             match result {
-                Ok(Ok(())) => {
-                    tracing::info!("clipboard sync to {} finished", target.display_name);
+                Ok(Ok(working_addr)) => {
+                    coordinator
+                        .peers
+                        .write()
+                        .await
+                        .promote_working_addr(&target.fingerprint, working_addr);
+                    tracing::info!(
+                        "clipboard sync to {} finished ({working_addr})",
+                        target.display_name
+                    );
                 }
                 Ok(Err(e)) => {
                     tracing::warn!("clipboard sync to {} failed: {e:#}", target.display_name);
@@ -271,6 +281,10 @@ mod tests {
             endpoint_id: id.to_string(),
             fullname: format!("{id}._FC9F5ED42C8A._tcp.local."),
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), port),
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+                port,
+            )],
             info: RemoteDeviceInfo::new(
                 Some(name.to_string()),
                 Some(device_type),
