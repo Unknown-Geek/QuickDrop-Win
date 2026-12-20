@@ -1,9 +1,9 @@
 ; Inno Setup 6 script for QuickDrop for Windows (per-user installer, no admin required).
 ; Build locally with:
-;   iscc /DMyAppVersion=1.3.1 installer\quickdrop.iss
+;   iscc /DMyAppVersion=1.4.0 installer\quickdrop.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.1"
+  #define MyAppVersion "1.4.0"
 #endif
 
 [Setup]
