@@ -47,7 +47,7 @@ pub const CAP_NOTIFICATION_SYNC: &str = "nsync1";
 pub const CAP_CLIPBOARD_RECEIVE: &str = "cliprecv1";
 
 /// Fallback display name when a peer omits its name or sends invalid data.
-const UNNAMED_PEER_FALLBACK: &str = "AndroidDevice";
+pub const UNNAMED_PEER_FALLBACK: &str = "AndroidDevice";
 
 /// Parsed peer entry produced by mDNS browsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,9 @@ pub enum PeerEvent {
 #[derive(Debug, Default)]
 pub struct PeerRegistry {
     peers: HashMap<String, PeerDevice>,
+    /// Endpoint IDs whose advertised `n` record lacked a device name and fell
+    /// back to [`UNNAMED_PEER_FALLBACK`] (kept even after reverse-DNS rename).
+    unnamed_endpoints: HashSet<String>,
     /// Last authenticated inbound IP (preserving IPv6 `scope_id`) per key fingerprint.
     observed_addrs: HashMap<String, Vec<SocketAddr>>,
     /// Last outbound address that connected successfully per key fingerprint.
@@ -133,7 +136,62 @@ impl PeerRegistry {
                 }
             }
         }
+        if peer.info.name.as_deref() == Some(UNNAMED_PEER_FALLBACK) {
+            self.unnamed_endpoints.insert(peer.endpoint_id.clone());
+        } else {
+            self.unnamed_endpoints.remove(&peer.endpoint_id);
+        }
         self.peers.insert(peer.endpoint_id.clone(), peer)
+    }
+
+    /// Updates an unnamed peer's display name after a reverse-DNS hostname
+    /// lookup, ignoring stale results if the peer was replaced, removed, or
+    /// already acquired an explicit name.
+    pub fn update_unnamed_peer_name(
+        &mut self,
+        endpoint_id: &str,
+        fullname: &str,
+        resolved_name: String,
+    ) -> bool {
+        let Some(peer) = self.peers.get_mut(endpoint_id) else {
+            return false;
+        };
+        if peer.fullname != fullname
+            || peer.info.name.as_deref() != Some(UNNAMED_PEER_FALLBACK)
+            || resolved_name.trim().is_empty()
+        {
+            return false;
+        }
+        peer.info.name = Some(resolved_name);
+        true
+    }
+
+    /// Returns peers suitable for the tray **Send File...** menu, hiding an
+    /// unnamed non-QuickDrop peer (such as Google Play Services' parallel
+    /// `quickdrop=false` advertisement) whenever a `quickdrop=true` peer
+    /// already advertises the exact same IP address.
+    pub fn visible_menu_peers(&self) -> Vec<&PeerDevice> {
+        let quickdrop_ips: HashSet<IpAddr> = self
+            .peers
+            .values()
+            .filter(|peer| peer.info.is_quickdrop_peer)
+            .flat_map(|peer| peer.all_addrs().into_iter().map(|addr| addr.ip()))
+            .collect();
+
+        self.peers
+            .values()
+            .filter(|peer| {
+                if peer.info.is_quickdrop_peer
+                    || !self.unnamed_endpoints.contains(&peer.endpoint_id)
+                {
+                    return true;
+                }
+                !peer
+                    .all_addrs()
+                    .into_iter()
+                    .any(|addr| quickdrop_ips.contains(&addr.ip()))
+            })
+            .collect()
     }
 
     /// Records an inbound address from a cryptographically authenticated peer
@@ -185,6 +243,7 @@ impl PeerRegistry {
             .iter()
             .find(|(_, peer)| peer.fullname == fullname)
             .map(|(endpoint_id, _)| endpoint_id.clone())?;
+        self.unnamed_endpoints.remove(&key);
         self.peers.remove(&key)
     }
 
@@ -219,6 +278,7 @@ impl PeerRegistry {
     /// the local network changes or the system resumes from sleep).
     pub fn clear_peers(&mut self) {
         self.peers.clear();
+        self.unnamed_endpoints.clear();
         self.observed_addrs.clear();
         self.preferred_addrs.clear();
     }
@@ -388,6 +448,75 @@ pub fn build_txt_properties(config: &MdnsConfig) -> HashMap<String, String> {
         );
     }
     properties
+}
+
+/// Normalizes a reverse-DNS hostname into a readable display name matching
+/// `NearbyHostLookup.prettifyDisplayName` from `leonboe1/QuickDrop`.
+pub fn prettify_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_zone = trimmed.split('%').next().unwrap_or(trimmed);
+    let without_domain = without_zone.split('.').next().unwrap_or(without_zone);
+    let spaced = without_domain.replace(['-', '_'], " ");
+    let words: Vec<String> = spaced
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => {
+                    first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+                }
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
+}
+
+/// Resolves a peer's IPv4 reverse-DNS hostname (using `NI_NAMEREQD`) and
+/// prettifies it for display, mirroring `NearbyDeviceNameResolver.swift`.
+#[cfg(windows)]
+pub fn reverse_lookup_ipv4_name(ip: Ipv4Addr) -> Option<String> {
+    use windows_sys::Win32::Networking::WinSock::{
+        getnameinfo, AF_INET, NI_MAXHOST, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN,
+    };
+
+    let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    sa.sin_family = AF_INET;
+    sa.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+
+    let mut host_buf = [0u8; NI_MAXHOST as usize];
+    let rc = unsafe {
+        getnameinfo(
+            (&sa as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+            host_buf.as_mut_ptr(),
+            host_buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            NI_NAMEREQD as i32,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let nul = host_buf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(host_buf.len());
+    let raw = std::str::from_utf8(&host_buf[..nul]).ok()?;
+    prettify_hostname(raw)
+}
+
+#[cfg(not(windows))]
+pub fn reverse_lookup_ipv4_name(_ip: Ipv4Addr) -> Option<String> {
+    None
 }
 
 /// Parses TXT records from a discovered service into [`RemoteDeviceInfo`].
@@ -1717,6 +1846,207 @@ mod tests {
         // After clearing, a fresh peer on the new network does not inherit stale addresses.
         registry.upsert(make_peer(new_v4));
         assert_eq!(registry.get("J5nP").unwrap().all_addrs(), vec![new_v4]);
+    }
+
+    #[test]
+    fn prettify_hostname_matches_swift_rules() {
+        assert_eq!(
+            prettify_hostname("pixel-8_pro.local.").as_deref(),
+            Some("Pixel 8 Pro")
+        );
+        assert_eq!(
+            prettify_hostname("  galaxy_s24%20.lan ").as_deref(),
+            Some("Galaxy S24")
+        );
+        assert_eq!(prettify_hostname("   "), None);
+        assert_eq!(prettify_hostname("---.local"), None);
+    }
+
+    #[test]
+    fn visible_menu_peers_hides_unnamed_non_quickdrop_sharing_ip_and_supports_rename() {
+        let mut registry = PeerRegistry::new();
+        let phone_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
+        let other_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 17));
+        let make =
+            |id: &str, fullname: &str, ip: IpAddr, port: u16, name: &str, qd: bool| PeerDevice {
+                endpoint_id: id.into(),
+                fullname: fullname.into(),
+                addr: SocketAddr::new(ip, port),
+                addrs: vec![SocketAddr::new(ip, port)],
+                info: RemoteDeviceInfo::new(
+                    Some(name.into()),
+                    Some(if qd {
+                        DeviceType::Phone
+                    } else {
+                        DeviceType::Unknown
+                    }),
+                    Some(id.into()),
+                    qd,
+                    qd.then(|| "5aef59a48dff".into()),
+                    qd,
+                    qd,
+                ),
+            };
+
+        // Unnamed Google Play Services peer on the same IP as Shravan (QuickDrop).
+        registry.upsert(make(
+            "B6SH",
+            "b6._FC9F5ED42C8A._tcp.local.",
+            phone_ip,
+            53601,
+            UNNAMED_PEER_FALLBACK,
+            false,
+        ));
+        registry.upsert(make(
+            "D3CK",
+            "d3._FC9F5ED42C8A._tcp.local.",
+            other_ip,
+            53601,
+            UNNAMED_PEER_FALLBACK,
+            false,
+        ));
+        // Before QuickDrop peer is seen, both unnamed peers are visible.
+        assert_eq!(registry.visible_menu_peers().len(), 2);
+
+        // Once reverse DNS names D3CK, stale fullname updates are ignored.
+        assert!(!registry.update_unnamed_peer_name(
+            "D3CK",
+            "wrong._FC9F5ED42C8A._tcp.local.",
+            "Ignored".into()
+        ));
+        assert!(registry.update_unnamed_peer_name(
+            "D3CK",
+            "d3._FC9F5ED42C8A._tcp.local.",
+            "Pixel 7".into()
+        ));
+        assert_eq!(registry.get("D3CK").unwrap().info.display_name(), "Pixel 7");
+
+        // Even if B6SH got renamed before J5nP arrived, J5nP hides B6SH once present.
+        assert!(registry.update_unnamed_peer_name(
+            "B6SH",
+            "b6._FC9F5ED42C8A._tcp.local.",
+            "Shravan Phone".into()
+        ));
+        registry.upsert(make(
+            "J5nP",
+            "j5._FC9F5ED42C8A._tcp.local.",
+            phone_ip,
+            45399,
+            "Shravan",
+            true,
+        ));
+        let mut ids: Vec<&str> = registry
+            .visible_menu_peers()
+            .into_iter()
+            .map(|p| p.endpoint_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["D3CK", "J5nP"]);
+
+        // If J5nP goes offline, B6SH becomes visible again.
+        registry.remove_by_fullname("j5._FC9F5ED42C8A._tcp.local.");
+        assert_eq!(registry.visible_menu_peers().len(), 2);
+    }
+
+    #[test]
+    fn prettify_hostname_matches_swift_rules() {
+        assert_eq!(
+            prettify_hostname("pixel-8_pro.local.").as_deref(),
+            Some("Pixel 8 Pro")
+        );
+        assert_eq!(
+            prettify_hostname("  galaxy_s24%20.lan ").as_deref(),
+            Some("Galaxy S24")
+        );
+        assert_eq!(prettify_hostname("   "), None);
+        assert_eq!(prettify_hostname("---.local"), None);
+    }
+
+    #[test]
+    fn visible_menu_peers_hides_unnamed_non_quickdrop_sharing_ip_and_supports_rename() {
+        let mut registry = PeerRegistry::new();
+        let phone_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
+        let other_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 17));
+        let make = |id: &str, fullname: &str, ip: IpAddr, port: u16, name: &str, qd: bool| {
+            PeerDevice {
+                endpoint_id: id.into(),
+                fullname: fullname.into(),
+                addr: SocketAddr::new(ip, port),
+                addrs: vec![SocketAddr::new(ip, port)],
+                info: RemoteDeviceInfo::new(
+                    Some(name.into()),
+                    Some(if qd {
+                        DeviceType::Phone
+                    } else {
+                        DeviceType::Unknown
+                    }),
+                    Some(id.into()),
+                    qd,
+                    qd.then(|| "5aef59a48dff".into()),
+                    qd,
+                    qd,
+                ),
+            }
+        };
+
+        // Unnamed Google Play Services peer on the same IP as Shravan (QuickDrop).
+        registry.upsert(make(
+            "B6SH",
+            "b6._FC9F5ED42C8A._tcp.local.",
+            phone_ip,
+            53601,
+            UNNAMED_PEER_FALLBACK,
+            false,
+        ));
+        registry.upsert(make(
+            "D3CK",
+            "d3._FC9F5ED42C8A._tcp.local.",
+            other_ip,
+            53601,
+            UNNAMED_PEER_FALLBACK,
+            false,
+        ));
+        // Before QuickDrop peer is seen, both unnamed peers are visible.
+        assert_eq!(registry.visible_menu_peers().len(), 2);
+
+        // Once reverse DNS names D3CK, stale fullname updates are ignored.
+        assert!(!registry.update_unnamed_peer_name(
+            "D3CK",
+            "wrong._FC9F5ED42C8A._tcp.local.",
+            "Ignored".into()
+        ));
+        assert!(registry.update_unnamed_peer_name(
+            "D3CK",
+            "d3._FC9F5ED42C8A._tcp.local.",
+            "Pixel 7".into()
+        ));
+        assert_eq!(registry.get("D3CK").unwrap().info.display_name(), "Pixel 7");
+
+        // Even if B6SH got renamed before J5nP arrived, J5nP hides B6SH once present.
+        assert!(registry.update_unnamed_peer_name(
+            "B6SH",
+            "b6._FC9F5ED42C8A._tcp.local.",
+            "Shravan Phone".into()
+        ));
+        registry.upsert(make(
+            "J5nP",
+            "j5._FC9F5ED42C8A._tcp.local.",
+            phone_ip,
+            45399,
+            "Shravan",
+            true,
+        ));
+        let mut ids: Vec<&str> = registry
+            .visible_menu_peers()
+            .into_iter()
+            .map(|p| p.endpoint_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["D3CK", "J5nP"]);
+
+        // If J5nP goes offline, B6SH becomes visible again.
+        registry.remove_by_fullname("j5._FC9F5ED42C8A._tcp.local.");
+        assert_eq!(registry.visible_menu_peers().len(), 2);
     }
 
     #[test]
