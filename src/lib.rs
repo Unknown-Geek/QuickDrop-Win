@@ -21,6 +21,7 @@ pub mod pairing;
 pub mod proto;
 pub mod protocol;
 pub mod secure_message;
+pub mod send_ipc;
 pub mod settings;
 pub mod shortcut;
 pub mod single_instance;
