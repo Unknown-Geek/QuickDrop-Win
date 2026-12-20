@@ -2,7 +2,7 @@
 
 ## Status
 
-**Pending SignPath Foundation approval.** Current releases (including `v1.0.0`) are **unsigned**.
+**Pending SignPath Foundation approval.** Current releases (including `v1.3.0`) are **unsigned**.
 
 Once approved into the SignPath Foundation open-source program, this policy will activate with the required attribution:
 
@@ -35,7 +35,7 @@ QuickDrop for Windows is a **local-network-only** application with **no cloud se
 - **Direct peer-to-peer transfers:** Files, text, links, Wi-Fi credentials, mirrored notifications, and clipboard updates are sent directly between your PC and peers on your local network over TCP, encrypted with UKEY2 + `SecureMessage`. No data passes through external servers.
 - **No plaintext Wi-Fi passwords in logs:** Incoming Wi-Fi credentials are never written to log files.
 - **Local storage only:** Device keys, trusted device certificates, settings, and logs live solely under `%APPDATA%\QuickDrop\` (with `identity.bin` and `trusted_devices.bin` protected by Windows DPAPI). Received files are saved under `%USERPROFILE%\Downloads\QuickDrop\` (or your configured `download_dir`).
-- **No remote data collection:** This application makes no outbound HTTP/HTTPS requests on its own. External URLs are opened in your default browser only if you accept a URL transfer from a peer.
+- **No automatic remote calls:** QuickDrop makes no background or automatic outbound HTTP/HTTPS requests. The only outbound HTTPS call is the user-initiated **Check for Updates...** tray action, which sends a `GET` request via Win32 WinHTTP to `https://api.github.com/repos/Unknown-Geek/QuickDrop-Win/releases/latest` (with a `QuickDrop-Win/<version>` User-Agent) and never downloads or executes files automatically. External URLs open in your default browser only if you confirm an update prompt or accept a URL transfer from a peer.
 
 ## Verifying downloads
 

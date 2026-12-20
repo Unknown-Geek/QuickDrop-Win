@@ -206,6 +206,7 @@ pub fn run_tray_loop(
     const ID_ALLOW_PAIRING_TOGGLE: &str = "allow_pairing_toggle";
     const ID_CLIPBOARD_TOGGLE: &str = "clipboard_toggle";
     const ID_OPEN_DOWNLOADS: &str = "open_downloads";
+    const ID_CHECK_UPDATES: &str = "check_updates";
     const ID_QUIT: &str = "quit";
     const ID_SEND_PREFIX: &str = "send:";
     const ID_FORGET_PREFIX: &str = "forget:";
@@ -314,6 +315,8 @@ pub fn run_tray_loop(
 
         let open_dl = MenuItem::with_id(ID_OPEN_DOWNLOADS, "Open Downloads Folder", true, None);
         let _ = menu.append(&open_dl);
+        let check_updates = MenuItem::with_id(ID_CHECK_UPDATES, "Check for Updates...", true, None);
+        let _ = menu.append(&check_updates);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let quit = MenuItem::with_id(ID_QUIT, "Quit", true, None);
         let _ = menu.append(&quit);
@@ -345,6 +348,7 @@ pub fn run_tray_loop(
         .map_err(|e| anyhow::anyhow!("failed to create system tray icon: {e}"))?;
 
     let menu_events = MenuEvent::receiver();
+    let update_check_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     on_ready(controller);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -357,6 +361,22 @@ pub fn run_tray_loop(
                 let _ = cmd_tx.send(TrayCommand::ToggleClipboardSync);
             } else if id == ID_OPEN_DOWNLOADS {
                 let _ = cmd_tx.send(TrayCommand::OpenDownloads);
+            } else if id == ID_CHECK_UPDATES {
+                use std::sync::atomic::Ordering;
+                if update_check_in_flight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let flag = update_check_in_flight.clone();
+                    std::thread::spawn(move || {
+                        let result = crate::updater::check_for_updates();
+                        if let Err(ref e) = result {
+                            tracing::warn!("update check failed: {e}");
+                        }
+                        crate::updater::show_update_dialog(&result);
+                        flag.store(false, Ordering::SeqCst);
+                    });
+                }
             } else if id == ID_QUIT {
                 let _ = cmd_tx.send(TrayCommand::Quit);
                 return Ok(());

@@ -13,10 +13,17 @@ An unofficial community Windows client inspired by [QuickDrop](https://github.co
 
 ## Quick Start
 
-1. Install and launch QuickDrop on Windows. Allow **`quickdrop-win.exe` on Private networks only** when Windows Firewall prompts.
-   - *Seeing **"Windows protected your PC"**?* This build is unsigned, so SmartScreen flags it as unrecognized — click **More info**, then **Run anyway** *(you can verify the `.sha256` checksum first; see [TECHNICAL.md](TECHNICAL.md#verify-downloads-sha-256))*.
+1. Install and launch QuickDrop on Windows. Allow **`quickdrop-win.exe` on Private networks only** when Windows Firewall prompts *(do not enable Public networks)*.
+   - *Seeing **"Windows protected your PC"**?* Releases are currently unsigned, so Windows Defender SmartScreen flags them as unrecognized — click **More info**, then **Run anyway** *(you can verify the `.sha256` checksum first; see [TECHNICAL.md](TECHNICAL.md#verify-downloads-sha-256))*.
+   - QuickDrop runs as a **single instance** in the system tray — launching it a second time shows a notice instead of opening duplicate icons.
 2. Keep your phone and PC on the same Wi-Fi network, open **QuickDrop for Android**, tap your PC, and start **Notification Sync** or **Clipboard Sync** pairing.
 3. Scan the QR code that pops up on Windows *(or send a file/text first and click **Accept & Trust** after checking the 4-digit PIN)*.
+
+## Everyday Use
+
+- **Send from File Explorer:** Right-click a file (**Show more options → Send with QuickDrop** on Windows 11) or use **Send to → QuickDrop** to send one or more files at once. Both installer and portable builds register this per-user automatically (unless unchecked in Setup).
+- **Trusted Devices:** Right-click the tray icon → **Trusted Devices** to view each paired device's active grants or click **Forget Device** to remove it with a confirmation prompt.
+- **Check for Updates:** Right-click the tray icon → **Check for Updates...** to check GitHub Releases manually. QuickDrop never checks automatically and never downloads or runs installers on its own.
 
 Technical details, CLI flags, `settings.json`, SHA-256 verification, and build instructions are in **[TECHNICAL.md](TECHNICAL.md)**. See **[CODE_SIGNING.md](CODE_SIGNING.md)** for our code signing policy (SignPath Foundation application pending) and privacy policy.
 
