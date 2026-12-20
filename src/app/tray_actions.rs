@@ -11,6 +11,75 @@ use crate::pairing::PairingMode;
 use crate::tray::{TrayCommand, TrayController};
 use crate::{identity, mdns, notify, pairing, protocol, settings, transfer, tray, trust, ui};
 
+pub(super) struct SendTargetContext {
+    pub peers: Arc<RwLock<mdns::PeerRegistry>>,
+    pub identity: Arc<identity::IdentityManager>,
+    pub trust_store: Arc<trust::TrustStore>,
+    pub endpoint_id: [u8; 4],
+    pub local_endpoint_info: EndpointInfo,
+}
+
+pub(super) fn spawn_send_files_to_target(
+    target_id: String,
+    paths: Vec<PathBuf>,
+    ctx: SendTargetContext,
+) {
+    tokio::spawn(async move {
+        let peer_opt = ctx.peers.read().await.get(&target_id).cloned();
+        let Some(peer) = peer_opt else {
+            notify::try_show_status_notification(
+                "QuickDrop send failed",
+                "Device is no longer nearby",
+                "",
+            );
+            return;
+        };
+        let name = peer.info.display_name().to_string();
+        match protocol::send_files_any(
+            &peer.all_addrs(),
+            &ctx.endpoint_id,
+            &ctx.local_endpoint_info,
+            &ctx.identity,
+            &ctx.trust_store,
+            &paths,
+        )
+        .await
+        {
+            Ok((_, working_addr)) => {
+                if let Some(fp) = peer.info.key_fingerprint.as_deref() {
+                    ctx.peers
+                        .write()
+                        .await
+                        .promote_working_addr(fp, working_addr);
+                }
+                let summary = if paths.len() == 1 {
+                    paths[0]
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string()
+                } else {
+                    format!("{} files", paths.len())
+                };
+                tracing::info!("sent {} file(s) to {name} ({working_addr})", paths.len());
+                notify::try_show_status_notification(
+                    "File sent",
+                    &format!("Sent to {name}"),
+                    &summary,
+                );
+            }
+            Err(e) => {
+                tracing::warn!("failed to send file(s) to {name}: {e:#}");
+                notify::try_show_status_notification(
+                    "QuickDrop send failed",
+                    &format!("Could not send to {name}"),
+                    &e.to_string(),
+                );
+            }
+        }
+    });
+}
+
 pub(super) struct TrayCommandContext {
     pub tray: Option<TrayController>,
     pub peers: Arc<RwLock<mdns::PeerRegistry>>,
@@ -115,58 +184,17 @@ pub(super) fn spawn_tray_command_task(
                     endpoint_id: target_id,
                     path,
                 } => {
-                    let peer_opt = peers_cmd.read().await.get(&target_id).cloned();
-                    let Some(peer) = peer_opt else {
-                        notify::try_show_status_notification(
-                            "QuickDrop send failed",
-                            "Device is no longer nearby",
-                            "",
-                        );
-                        continue;
-                    };
-                    let id_send = identity_cmd.clone();
-                    let trust_send = trust_cmd.clone();
-                    let ep_send = ep_info_cmd.clone();
-                    let peers_send = peers_cmd.clone();
-                    tokio::spawn(async move {
-                        let name = peer.info.display_name().to_string();
-                        match protocol::send_files_any(
-                            &peer.all_addrs(),
-                            &endpoint_id,
-                            &ep_send,
-                            &id_send,
-                            &trust_send,
-                            std::slice::from_ref(&path),
-                        )
-                        .await
-                        {
-                            Ok((_, working_addr)) => {
-                                if let Some(fp) = peer.info.key_fingerprint.as_deref() {
-                                    peers_send
-                                        .write()
-                                        .await
-                                        .promote_working_addr(fp, working_addr);
-                                }
-                                tracing::info!(
-                                    "sent {} to {name} ({working_addr})",
-                                    path.display()
-                                );
-                                notify::try_show_status_notification(
-                                    "File sent",
-                                    &format!("Sent to {name}"),
-                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!("failed to send file to {name}: {e:#}");
-                                notify::try_show_status_notification(
-                                    "QuickDrop send failed",
-                                    &format!("Could not send to {name}"),
-                                    &e.to_string(),
-                                );
-                            }
-                        }
-                    });
+                    spawn_send_files_to_target(
+                        target_id,
+                        vec![path],
+                        SendTargetContext {
+                            peers: peers_cmd.clone(),
+                            identity: identity_cmd.clone(),
+                            trust_store: trust_cmd.clone(),
+                            endpoint_id,
+                            local_endpoint_info: ep_info_cmd.clone(),
+                        },
+                    );
                 }
                 TrayCommand::OpenDownloads => {
                     let _ = std::fs::create_dir_all(&save_dir_cmd);

@@ -250,12 +250,13 @@ fn is_explorer_send_disabled_by_installer() -> bool {
     String::from_utf16_lossy(&buf[..end]).trim() == "1"
 }
 
-/// Ensures the per-user Explorer "Send with QuickDrop" cascading menu and
-/// `SendTo\QuickDrop.lnk` shortcut are registered (with the fallback scan item
-/// until live peers are discovered), unless opted out in Setup.
+/// Ensures the per-user Explorer "Send with QuickDrop" cascading menu is
+/// registered (with the fallback scan item until live peers are discovered),
+/// unless opted out in Setup, and removes any legacy `SendTo\QuickDrop.lnk`.
 #[cfg(windows)]
 pub fn ensure_explorer_send() -> anyhow::Result<()> {
-    sync_explorer_send_peers_inner(&[], true)
+    remove_legacy_sendto_shortcut();
+    sync_explorer_send_peers_inner(&[])
 }
 
 #[cfg(not(windows))]
@@ -263,22 +264,35 @@ pub fn ensure_explorer_send() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Deletes `%APPDATA%\Microsoft\Windows\SendTo\QuickDrop.lnk` left behind by
+/// older versions now that cascading **Send with QuickDrop** handles both
+/// single-file and multi-file selections directly.
+pub fn remove_legacy_sendto_shortcut() {
+    if let Some(sendto_path) = sendto_shortcut_path() {
+        if sendto_path.is_file() {
+            if let Err(e) = std::fs::remove_file(&sendto_path) {
+                tracing::debug!(
+                    "failed to remove legacy SendTo shortcut {}: {e}",
+                    sendto_path.display()
+                );
+            }
+        }
+    }
+}
+
 /// Rebuilds the cascading `Send with QuickDrop` submenu under
 /// `HKCU\Software\Classes\*\shell\QuickDropSend\shell` so hovering in Explorer
 /// lists the currently visible nearby devices directly.
 ///
-/// When `peers` is empty (e.g. before discovery completes or on clean exit), a
-/// single `Choose Device (Scan)...` item invokes `--send "%1"`.
+/// When `peers` is empty (e.g. before discovery completes), a single
+/// `Choose Device (Scan)...` item invokes `--send "%1"`.
 #[cfg(windows)]
 pub fn sync_explorer_send_peers(peers: &[(String, String)]) -> anyhow::Result<()> {
-    sync_explorer_send_peers_inner(peers, false)
+    sync_explorer_send_peers_inner(peers)
 }
 
 #[cfg(windows)]
-fn sync_explorer_send_peers_inner(
-    peers: &[(String, String)],
-    force_update_sendto: bool,
-) -> anyhow::Result<()> {
+fn sync_explorer_send_peers_inner(peers: &[(String, String)]) -> anyhow::Result<()> {
     use anyhow::{anyhow, Context};
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
@@ -358,13 +372,14 @@ fn sync_explorer_send_peers_inner(
     };
 
     // Parent cascading key: `MUIVerb` + empty `SubCommands` + no `(Default)`.
-    // `MultiSelectModel=Single` avoids Windows spawning one process per file on
-    // multi-select; users can use `Send to -> QuickDrop` for multi-file sends.
+    // `MultiSelectModel=Player` allows up to 100 selected files in Explorer;
+    // each short-lived `--send "<file>" --to "<id>"` process forwards its path
+    // to the running daemon over a named pipe so all files send in one batch.
     delete_default_value(EXPLORER_SHELL_KEY);
     set_reg_sz(EXPLORER_SHELL_KEY, Some("MUIVerb"), EXPLORER_SEND_LABEL)?;
     set_reg_sz(EXPLORER_SHELL_KEY, Some("Icon"), &exe_str)?;
     set_reg_sz(EXPLORER_SHELL_KEY, Some("SubCommands"), "")?;
-    set_reg_sz(EXPLORER_SHELL_KEY, Some("MultiSelectModel"), "Single")?;
+    set_reg_sz(EXPLORER_SHELL_KEY, Some("MultiSelectModel"), "Player")?;
 
     // Remove legacy flat `command` subkey if upgrading from a pre-cascading build.
     let legacy_cmd_w = wide(&format!(r"{EXPLORER_SHELL_KEY}\command"));
@@ -391,6 +406,7 @@ fn sync_explorer_send_peers_inner(
         );
         let cmd_key = format!(r"{item_key}\command");
         set_reg_sz(&item_key, Some("MUIVerb"), label)?;
+        set_reg_sz(&item_key, Some("MultiSelectModel"), "Player")?;
         set_reg_sz(
             &cmd_key,
             None,
@@ -403,18 +419,10 @@ fn sync_explorer_send_peers_inner(
         let scan_key = format!(r"{EXPLORER_SHELL_SUBKEYS_ROOT}\00_scan");
         let scan_cmd_key = format!(r"{scan_key}\command");
         set_reg_sz(&scan_key, Some("MUIVerb"), EXPLORER_SCAN_LABEL)?;
+        set_reg_sz(&scan_key, Some("MultiSelectModel"), "Single")?;
         set_reg_sz(&scan_cmd_key, None, &explorer_send_command(&exe_path))?;
     }
 
-    if let Some(sendto_path) = sendto_shortcut_path() {
-        if force_update_sendto || !sendto_path.is_file() {
-            if let Err(e) =
-                save_shortcut(&sendto_path, &exe_path, Some("--send"), EXPLORER_SEND_LABEL)
-            {
-                tracing::debug!("failed to update SendTo shortcut: {e:#}");
-            }
-        }
-    }
     Ok(())
 }
 

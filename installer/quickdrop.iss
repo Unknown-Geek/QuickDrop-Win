@@ -39,7 +39,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "startupicon"; Description: "Start QuickDrop automatically when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
-Name: "explorersend"; Description: "Add ""Send with QuickDrop"" to Explorer context menu (""Show more options"" on Win 11) and SendTo menu"; GroupDescription: "Explorer integration:"
+Name: "explorersend"; Description: "Add ""Send with QuickDrop"" to Explorer context menu (""Show more options"" on Win 11)"; GroupDescription: "Explorer integration:"
 
 [Files]
 Source: "..\target\release\quickdrop-win.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,7 +50,6 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "QuickDrop for Windows"
 Name: "{autodesktop}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: desktopicon
 Name: "{userstartup}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: startupicon
-Name: "{userappdata}\Microsoft\Windows\SendTo\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; Parameters: "--send"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "Send with QuickDrop"; Tasks: explorersend
 
 [Registry]
 Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: string; ValueName: "DisableExplorerSend"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: not explorersend
@@ -78,38 +77,31 @@ begin
   Result := True;
 end;
 
+procedure DeleteLegacySendToShortcut;
+var
+  SendToPath: string;
+begin
+  SendToPath := ExpandConstant('{userappdata}\Microsoft\Windows\SendTo\QuickDrop.lnk');
+  if FileExists(SendToPath) then
+    DeleteFile(SendToPath);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\QuickDropSend');
+    DeleteLegacySendToShortcut;
   end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  SendToPath: string;
 begin
   if CurStep = ssPostInstall then
   begin
+    DeleteLegacySendToShortcut;
     if not WizardIsTaskSelected('explorersend') then
-    begin
       RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\QuickDropSend');
-    end
-    else
-    begin
-      SendToPath := ExpandConstant('{userappdata}\Microsoft\Windows\SendTo\QuickDrop.lnk');
-      if not FileExists(SendToPath) then
-      begin
-        Log('Explorer integration check failed: missing SendTo shortcut (' + SendToPath + ')');
-        if not WizardSilent then
-          MsgBox(
-            'Setup could not verify the "Send with QuickDrop" SendTo shortcut.' + #13#10 + #13#10 +
-            'Re-run QuickDrop Setup with Explorer integration checked, or launch QuickDrop once to register it.',
-            mbInformation, MB_OK
-          );
-      end;
-    end;
   end;
 end;
 

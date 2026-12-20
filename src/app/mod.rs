@@ -23,14 +23,16 @@ use crate::pairing::PairingMode;
 use crate::protocol::{ConsentPromptRequest, SessionConfig};
 use crate::tray::{TrayCommand, TrayConsentInfo, TrayController, TrayState};
 use crate::{
-    clipboard, clipboard_sync, endpoint_info, identity, mdns, notify, pairing, protocol, settings,
-    shortcut, storage, tray, trust, ui,
+    clipboard, clipboard_sync, endpoint_info, identity, mdns, notify, pairing, protocol, send_ipc,
+    settings, shortcut, storage, tray, trust, ui,
 };
 
 use inbound::{handle_inbound_event, InboundEventContext};
 pub use logging::init_tracing;
 use peers::spawn_peer_event_task;
-use tray_actions::{spawn_tray_command_task, TrayCommandContext};
+use tray_actions::{
+    spawn_send_files_to_target, spawn_tray_command_task, SendTargetContext, TrayCommandContext,
+};
 
 /// Maximum number of concurrently handled inbound connections.
 const MAX_INBOUND_CONNECTIONS: usize = 16;
@@ -322,6 +324,28 @@ pub async fn run_daemon(
             }
         }
     });
+
+    // Accept Explorer multi-select `--send "<file>" --to "<id>"` handoffs
+    // over a per-user named pipe and batch them into one transfer per target.
+    {
+        let peers_ipc = peers.clone();
+        let identity_ipc = identity.clone();
+        let trust_ipc = trust_store.clone();
+        let ep_ipc = local_endpoint_info.clone();
+        send_ipc::spawn_send_ipc_server(send_ipc::default_pipe_name(), move |target_id, files| {
+            spawn_send_files_to_target(
+                target_id,
+                files,
+                SendTargetContext {
+                    peers: peers_ipc.clone(),
+                    identity: identity_ipc.clone(),
+                    trust_store: trust_ipc.clone(),
+                    endpoint_id,
+                    local_endpoint_info: ep_ipc.clone(),
+                },
+            );
+        });
+    }
 
     // Handle menu actions emitted by the Windows tray thread.
     let (quit_tx, mut quit_rx) = mpsc::channel::<()>(1);

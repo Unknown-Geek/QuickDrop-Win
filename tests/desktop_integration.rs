@@ -155,3 +155,54 @@ fn updater_and_dpi_layout_contracts_hold() {
         assert!(layout.qr_size_px >= ui::scale_dpi(280, dpi));
     }
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_ipc_batches_concurrent_explorer_selections_for_same_target() {
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let pipe_name = format!(
+        r"\\.\pipe\QuickDrop.Windows.SendPipe.Test.{}.{}",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let (batch_tx, mut batch_rx) = mpsc::unbounded_channel::<(String, Vec<PathBuf>)>();
+    quickdrop_win::send_ipc::spawn_send_ipc_server(pipe_name.clone(), move |target, files| {
+        let _ = batch_tx.send((target, files));
+    });
+
+    // Give the server task a moment to create the initial pipe instance.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut handles = Vec::new();
+    for i in 0..5 {
+        let pipe = pipe_name.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            let path = PathBuf::from(format!(r"C:\Temp\photo_{i}.jpg"));
+            quickdrop_win::send_ipc::try_send_to_pipe(&pipe, "J5nP", &[path]).unwrap()
+        }));
+    }
+    for handle in handles {
+        assert!(handle.await.unwrap());
+    }
+
+    let (target, mut files) = tokio::time::timeout(Duration::from_secs(2), batch_rx.recv())
+        .await
+        .expect("timed out waiting for batched IPC send")
+        .expect("batch channel closed");
+    files.sort();
+    assert_eq!(target, "J5nP");
+    assert_eq!(files.len(), 5);
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(*file, PathBuf::from(format!(r"C:\Temp\photo_{i}.jpg")));
+    }
+
+    // No second batch should be emitted for those same 5 files.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(450), batch_rx.recv())
+            .await
+            .is_err()
+    );
+}

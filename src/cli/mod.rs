@@ -18,7 +18,7 @@ use crate::pairing::PairingMode;
 use crate::protocol::{self, ConsentDecision, ConsentPromptRequest};
 use crate::settings::Settings;
 use crate::trust::TrustStore;
-use crate::{notify, shortcut, single_instance, storage, ui};
+use crate::{notify, send_ipc, shortcut, single_instance, storage, ui};
 
 /// Parsed command-line options for `quickdrop-win`.
 #[derive(Debug, PartialEq, Eq)]
@@ -162,12 +162,22 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<C
 /// Binary entrypoint: initializes logging, parses CLI flags, loads local
 /// state, and dispatches either a one-shot CLI subcommand or the daemon.
 pub fn run() -> Result<()> {
-    app::init_tracing();
-
     let Some(opts) = parse_cli_args(std::env::args().skip(1))? else {
         return Ok(());
     };
 
+    // Fast path for Explorer multi-select (`MultiSelectModel=Player`): hand
+    // `--send <file> --to <id>` straight to the running daemon over IPC before
+    // opening the log file, loading keys, or running another mDNS scan.
+    if !opts.no_tray && !opts.send_files.is_empty() {
+        if let Some(target) = opts.target.as_deref() {
+            if let Ok(true) = send_ipc::try_send_to_daemon(target, &opts.send_files) {
+                return Ok(());
+            }
+        }
+    }
+
+    app::init_tracing();
     shortcut::set_process_app_id();
 
     let data_dir = storage::app_data_dir();

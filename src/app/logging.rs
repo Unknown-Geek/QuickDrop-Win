@@ -91,4 +91,3 @@ pub fn init_tracing() {
         .with_writer(writer)
         .init();
 }
-
