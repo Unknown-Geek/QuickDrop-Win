@@ -28,8 +28,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-AppMutex=Local\QuickDrop.Windows.SingleInstance
-CloseApplications=yes
+CloseApplications=force
 CloseApplicationsFilter=quickdrop-win.exe
 RestartApplications=no
 
