@@ -63,7 +63,12 @@ pub async fn connect_any_with_addr(addrs: &[SocketAddr]) -> Result<(TcpStream, S
     let mut last_err: Option<anyhow::Error> = None;
     for addr in addrs {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => return Ok((stream, *addr)),
+            Ok(Ok(stream)) => {
+                // Disable Nagle's algorithm so small sequential handshake and
+                // payload frames do not stall on delayed ACKs.
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, *addr));
+            }
             Ok(Err(e)) => {
                 tracing::debug!("TCP connect to {addr} failed: {e}");
                 last_err = Some(e.into());

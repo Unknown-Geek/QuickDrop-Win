@@ -574,6 +574,9 @@ pub async fn run_daemon(
         tokio::select! {
             accepted = accept_any(&listener, listener_v6.as_ref()) => {
                 let (stream, remote) = accepted?;
+                // Disable Nagle's algorithm so small sequential handshake and
+                // payload frames do not stall on delayed ACKs.
+                let _ = stream.set_nodelay(true);
                 tracing::info!("inbound connection from {remote}");
                 let clipboard_manager = clipboard_manager.clone();
                 let identity = identity.clone();

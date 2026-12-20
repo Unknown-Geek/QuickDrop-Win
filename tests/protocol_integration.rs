@@ -690,10 +690,11 @@ async fn connect_any_falls_back_to_reachable_loopback_listener() {
     let live_addr = live_listener.local_addr().unwrap();
 
     let accept_task = tokio::spawn(async move { live_listener.accept().await.unwrap() });
-    let (_stream, connected) = connect_any_with_addr(&[dead_addr, live_addr])
+    let (stream, connected) = connect_any_with_addr(&[dead_addr, live_addr])
         .await
         .unwrap();
     assert_eq!(connected, live_addr);
+    assert!(stream.nodelay().unwrap());
     let _ = accept_task.await.unwrap();
 }
 
