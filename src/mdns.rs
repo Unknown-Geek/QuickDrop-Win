@@ -1967,8 +1967,8 @@ mod tests {
         let mut registry = PeerRegistry::new();
         let phone_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
         let other_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 17));
-        let make = |id: &str, fullname: &str, ip: IpAddr, port: u16, name: &str, qd: bool| {
-            PeerDevice {
+        let make =
+            |id: &str, fullname: &str, ip: IpAddr, port: u16, name: &str, qd: bool| PeerDevice {
                 endpoint_id: id.into(),
                 fullname: fullname.into(),
                 addr: SocketAddr::new(ip, port),
@@ -1986,8 +1986,7 @@ mod tests {
                     qd,
                     qd,
                 ),
-            }
-        };
+            };
 
         // Unnamed Google Play Services peer on the same IP as Shravan (QuickDrop).
         registry.upsert(make(
