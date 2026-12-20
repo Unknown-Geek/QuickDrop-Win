@@ -11,8 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
-/// Poll interval for the Windows clipboard.
+/// Poll interval for non-Windows fallback watchers.
+#[cfg(not(windows))]
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Number of quick retries when Windows fires `WM_CLIPBOARDUPDATE` while
+/// another app briefly holds the clipboard lock.
+#[cfg(windows)]
+const READ_ATTEMPTS: u32 = 4;
 
 /// How often a clipboard write is retried when another app holds the
 /// clipboard lock (Windows returns a sharing violation in that case).
@@ -63,12 +69,18 @@ impl ClipboardManager {
         Ok(())
     }
 
-    /// Polls the Windows clipboard and forwards local changes to `tx`.
+    /// Watches the Windows clipboard using an event-driven `WM_CLIPBOARDUPDATE`
+    /// message-only window (`AddClipboardFormatListener`) and forwards local
+    /// changes to `tx`. Falls back to polling on non-Windows targets.
     ///
     /// Runs on a dedicated OS thread because `arboard`'s clipboard handle is
-    /// not `Send` and must stay on one thread.
+    /// not `Send` and the Win32 listener requires a thread message loop.
     pub fn spawn_watcher(&self, tx: Sender<String>) {
         let last_text = self.last_text.clone();
+        #[cfg(windows)]
+        std::thread::spawn(move || run_win32_clipboard_listener(last_text, tx));
+
+        #[cfg(not(windows))]
         std::thread::spawn(move || {
             let mut clipboard = match Clipboard::new() {
                 Ok(c) => c,
@@ -95,7 +107,6 @@ impl ClipboardManager {
 
                         if changed {
                             tracing::debug!("local clipboard changed ({} bytes)", current.len());
-                            // `blocking_send` is fine here: this is a plain OS thread.
                             if tx.blocking_send(current).is_err() {
                                 tracing::warn!("clipboard channel closed, watcher stopping");
                                 return;
@@ -103,13 +114,9 @@ impl ClipboardManager {
                         }
                     }
                     Err(arboard::Error::ContentNotAvailable) => {
-                        // Clipboard is empty or holds non-text content; baseline
-                        // is established so the next copied text broadcasts.
                         baseline_pending = false;
                     }
                     Err(e) => {
-                        // Transient sharing violation; retry on the next tick
-                        // (keeping `baseline_pending` intact if still starting).
                         tracing::trace!("clipboard read skipped: {e}");
                     }
                 }
@@ -117,6 +124,192 @@ impl ClipboardManager {
                 std::thread::sleep(POLL_INTERVAL);
             }
         });
+    }
+}
+
+#[cfg(windows)]
+fn run_win32_clipboard_listener(last_text: Arc<Mutex<String>>, tx: Sender<String>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::{
+        AddClipboardFormatListener, RemoveClipboardFormatListener,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP,
+        WM_CLIPBOARDUPDATE, WM_CREATE, WM_DESTROY, WM_NCDESTROY, WNDCLASSW,
+    };
+
+    const WM_APP_SEED_BASELINE: u32 = WM_APP + 20;
+
+    struct WatcherState {
+        clipboard: Clipboard,
+        last_text: Arc<Mutex<String>>,
+        baseline_pending: bool,
+        tx: Sender<String>,
+        listener_registered: bool,
+    }
+
+    fn read_and_forward(state: &mut WatcherState) -> bool {
+        if state.tx.is_closed() {
+            return false;
+        }
+        for attempt in 0..READ_ATTEMPTS {
+            match state.clipboard.get_text() {
+                Ok(current) => {
+                    let changed = {
+                        let mut last = match state.last_text.lock() {
+                            Ok(last) => last,
+                            Err(_) => {
+                                tracing::error!("clipboard state mutex poisoned");
+                                return false;
+                            }
+                        };
+                        record_observed_text(&mut last, &current, &mut state.baseline_pending)
+                    };
+                    if changed {
+                        tracing::debug!("local clipboard changed ({} bytes)", current.len());
+                        if state.tx.blocking_send(current).is_err() {
+                            tracing::warn!("clipboard channel closed, watcher stopping");
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                Err(arboard::Error::ContentNotAvailable) => {
+                    // Clipboard is empty or holds non-text content; baseline is
+                    // established so the next copied text broadcasts.
+                    state.baseline_pending = false;
+                    return true;
+                }
+                Err(e) => {
+                    if attempt + 1 < READ_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(20));
+                    } else {
+                        tracing::trace!("clipboard read skipped after {READ_ATTEMPTS} tries: {e}");
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CREATE => {
+                let cs = &*(lparam as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                0
+            }
+            WM_APP_SEED_BASELINE | WM_CLIPBOARDUPDATE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WatcherState;
+                if !ptr.is_null() && !read_and_forward(&mut *ptr) {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_DESTROY => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WatcherState;
+                if !ptr.is_null() && (*ptr).listener_registered {
+                    RemoveClipboardFormatListener(hwnd);
+                    (*ptr).listener_registered = false;
+                }
+                PostQuitMessage(0);
+                0
+            }
+            WM_NCDESTROY => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WatcherState;
+                if !ptr.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(ptr));
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    let clipboard = match Clipboard::new() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("failed to open clipboard: {e}");
+            return;
+        }
+    };
+
+    let state_ptr = Box::into_raw(Box::new(WatcherState {
+        clipboard,
+        last_text,
+        baseline_pending: true,
+        tx,
+        listener_registered: false,
+    }));
+
+    unsafe {
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let class_name: Vec<u16> = std::ffi::OsStr::new("QuickDropClipboardWatcher")
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            hinstance,
+            state_ptr as _,
+        );
+        if hwnd.is_null() {
+            tracing::error!("failed to create clipboard listener message window");
+            drop(Box::from_raw(state_ptr));
+            return;
+        }
+
+        if AddClipboardFormatListener(hwnd) == 0 {
+            tracing::error!("AddClipboardFormatListener failed");
+            DestroyWindow(hwnd);
+            return;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WatcherState;
+        if !ptr.is_null() {
+            (*ptr).listener_registered = true;
+        }
+        // Seed the initial clipboard baseline after registering the listener so
+        // pre-existing text is not broadcast and no update is missed in between.
+        PostMessageW(hwnd, WM_APP_SEED_BASELINE, 0, 0);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 

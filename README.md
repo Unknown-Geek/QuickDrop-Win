@@ -4,7 +4,7 @@
   <img src="assets/quickdrop.png" width="88" height="88" alt="QuickDrop for Windows icon" />
 </p>
 
-An unofficial Windows port of [QuickDrop](https://github.com/leonboe1/QuickDrop) and [NearDrop](https://github.com/grishka/NearDrop) for sending files, text, links, and Wi-Fi passwords over local Wi-Fi — with mirrored Android notifications and two-way clipboard sync.
+An unofficial community Windows client inspired by [QuickDrop](https://github.com/leonboe1/QuickDrop) and [NearDrop](https://github.com/grishka/NearDrop) — **not affiliated with Leon Böttger, Grishka, or Google** — for sending files, text, links, and Wi-Fi passwords over local Wi-Fi with mirrored Android notifications and two-way clipboard sync. Please file Windows issues [here](https://github.com/Unknown-Geek/QuickDrop-Win/issues), not on Leon's repo.
 
 ## Downloads
 

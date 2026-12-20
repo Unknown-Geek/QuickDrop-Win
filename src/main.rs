@@ -1198,6 +1198,16 @@ fn main() -> Result<()> {
         ));
     }
 
+    let Some(_single_instance) = ui_win::acquire_single_instance() else {
+        tracing::info!("QuickDrop for Windows is already running; exiting duplicate instance");
+        if opts.no_tray || !cfg!(windows) {
+            eprintln!("QuickDrop for Windows is already running.");
+        } else {
+            ui_win::show_already_running_dialog();
+        }
+        return Ok(());
+    };
+
     if let Err(e) = shortcut::ensure_start_menu_shortcut() {
         tracing::warn!("could not register Start Menu shortcut: {e:#}");
     }
