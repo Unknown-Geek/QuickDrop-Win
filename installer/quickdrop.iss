@@ -38,6 +38,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "startupicon"; Description: "Start QuickDrop automatically when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "explorersend"; Description: "Add ""Send with QuickDrop"" to Explorer context menu (""Show more options"" on Win 11) and SendTo menu"; GroupDescription: "Explorer integration:"
 
 [Files]
 Source: "..\target\release\quickdrop-win.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,7 +49,47 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "QuickDrop for Windows"
 Name: "{autodesktop}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: desktopicon
 Name: "{userstartup}\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; Tasks: startupicon
+Name: "{userappdata}\Microsoft\Windows\SendTo\QuickDrop"; Filename: "{app}\quickdrop-win.exe"; Parameters: "--send"; WorkingDir: "{app}"; IconFilename: "{app}\quickdrop-win.exe"; AppUserModelID: "QuickDrop.Windows"; Comment: "Send with QuickDrop"; Tasks: explorersend
+
+[Registry]
+Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: string; ValueName: "DisableExplorerSend"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: not explorersend
+Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: none; ValueName: "DisableExplorerSend"; Flags: deletevalue uninsdeletekeyifempty; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: ""; ValueData: "Send with QuickDrop"; Flags: uninsdeletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\quickdrop-win.exe"; Flags: uninsdeletevalue; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quickdrop-win.exe"" --send ""%1"""; Flags: uninsdeletekey; Tasks: explorersend
 
 [Run]
 Filename: "{app}\quickdrop-win.exe"; Description: "{cm:LaunchProgram,QuickDrop}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  CmdVal: string;
+  SendToPath: string;
+  HasContextMenu: Boolean;
+  HasSendTo: Boolean;
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('explorersend') then
+  begin
+    HasContextMenu :=
+      RegQueryStringValue(HKCU, 'Software\Classes\*\shell\QuickDropSend\command', '', CmdVal) and
+      (Trim(CmdVal) <> '');
+    SendToPath := ExpandConstant('{userappdata}\Microsoft\Windows\SendTo\QuickDrop.lnk');
+    HasSendTo := FileExists(SendToPath);
+
+    if (not HasContextMenu) or (not HasSendTo) then
+    begin
+      Log(Format(
+        'Explorer integration check failed: context_menu=%d, sendto=%d (%s)',
+        [Ord(HasContextMenu), Ord(HasSendTo), SendToPath]
+      ));
+      if not WizardSilent then
+        MsgBox(
+          'Setup could not verify the "Send with QuickDrop" Explorer integration.' + #13#10 + #13#10 +
+          'Re-run QuickDrop Setup with Explorer integration checked, or launch QuickDrop once to register it.',
+          mbInformation, MB_OK
+        );
+    end;
+  end;
+end;
 

@@ -155,11 +155,15 @@ async fn accept_any(
     }
 }
 
-/// Registers the Start Menu shortcut and runs the daemon either headless or
-/// alongside the Windows system tray event loop.
+/// Registers the Start Menu shortcut and Explorer "Send with QuickDrop"
+/// integration (unless disabled during Setup), then runs the daemon either
+/// headless or alongside the Windows system tray event loop.
 pub fn run_daemon_entrypoint(opts: CliOptions, ctx: DaemonContext) -> Result<()> {
     if let Err(e) = shortcut::ensure_start_menu_shortcut() {
         tracing::warn!("could not register Start Menu shortcut: {e:#}");
+    }
+    if let Err(e) = shortcut::ensure_explorer_send() {
+        tracing::warn!("could not register Explorer Send with QuickDrop menu: {e:#}");
     }
 
     let clipboard_sync_enabled_initial = ctx.settings.clipboard_sync_enabled;

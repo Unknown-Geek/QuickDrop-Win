@@ -22,3 +22,7 @@ Tip: You can also send a file or text from your phone first and click
 
 Privacy: If you connect to shared/public Wi-Fi, right-click the QuickDrop
 tray icon and uncheck "Allow Pairing Requests" to block incoming QR popups.
+
+Explorer send: Right-click a file ("Show more options" on Windows 11) and
+choose "Send with QuickDrop", or use "Send to -> QuickDrop" for multiple
+files at once. (Portable builds register this automatically on launch.)
