@@ -299,6 +299,9 @@ async fn discover_and_select_peer(
             Ok(Some(PeerEvent::Removed { fullname })) => {
                 registry.remove_by_fullname(&fullname);
             }
+            Ok(Some(PeerEvent::Cleared)) => {
+                registry.clear_peers();
+            }
             Ok(None) => break,
             Err(_) => {
                 if target_filter.is_none() && registry.len() == 1 {
