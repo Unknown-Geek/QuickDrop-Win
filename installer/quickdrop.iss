@@ -1,9 +1,9 @@
 ; Inno Setup 6 script for QuickDrop for Windows (per-user installer, no admin required).
 ; Build locally with:
-;   iscc /DMyAppVersion=1.3.0 installer\quickdrop.iss
+;   iscc /DMyAppVersion=1.3.1 installer\quickdrop.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.0"
+  #define MyAppVersion "1.3.1"
 #endif
 
 [Setup]
@@ -73,6 +73,8 @@ var
   SendToPath: string;
   HasContextMenu: Boolean;
   HasSendTo: Boolean;
+  ContextStatus: string;
+  SendToStatus: string;
 begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('explorersend') then
   begin
@@ -84,10 +86,18 @@ begin
 
     if (not HasContextMenu) or (not HasSendTo) then
     begin
-      Log(Format(
-        'Explorer integration check failed: context_menu=%d, sendto=%d (%s)',
-        [Ord(HasContextMenu), Ord(HasSendTo), SendToPath]
-      ));
+      if HasContextMenu then
+        ContextStatus := '1'
+      else
+        ContextStatus := '0';
+      if HasSendTo then
+        SendToStatus := '1'
+      else
+        SendToStatus := '0';
+      Log(
+        'Explorer integration check failed: context_menu=' + ContextStatus +
+        ', sendto=' + SendToStatus + ' (' + SendToPath + ')'
+      );
       if not WizardSilent then
         MsgBox(
           'Setup could not verify the "Send with QuickDrop" Explorer integration.' + #13#10 + #13#10 +

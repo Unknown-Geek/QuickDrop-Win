@@ -30,3 +30,32 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      - name: Verify installer script
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          $placeholder = "target\release\quickdrop-win.exe"
+          $hadPlaceholder = Test-Path $placeholder
+          try {
+            if (-not $hadPlaceholder) {
+              New-Item -ItemType Directory -Force -Path target\release | Out-Null
+              Set-Content -Path $placeholder -Value "" -NoNewline
+            }
+            New-Item -ItemType Directory -Force -Path dist | Out-Null
+            & $iscc "/DMyAppVersion=0.0.0" "installer\quickdrop.iss"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (-not $hadPlaceholder) {
+              Remove-Item $placeholder -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item "dist\QuickDrop-Setup.exe" -Force -ErrorAction SilentlyContinue
+          }
