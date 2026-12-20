@@ -174,6 +174,9 @@ pub fn run_daemon_entrypoint(opts: CliOptions, ctx: DaemonContext) -> Result<()>
     let initial_state = TrayState {
         port: 0,
         peers: Vec::new(),
+        trusted_devices: tray::build_trusted_device_entries(
+            &ctx.trust_store.trusted_certificates(),
+        ),
         clipboard_sync_enabled: clipboard_sync_enabled_initial,
         allow_pairing_requests: allow_pairing_initial,
         pending_consent: None,
@@ -312,10 +315,26 @@ pub async fn run_daemon(
 
     if let Some(tray) = tray.as_ref() {
         let allow_pairing_initial = allow_pairing_state.load(Ordering::Relaxed);
+        let trusted_initial =
+            tray::build_trusted_device_entries(&trust_store.trusted_certificates());
         tray.update(|state| {
             state.port = port;
+            state.trusted_devices = trusted_initial;
             state.clipboard_sync_enabled = settings.clipboard_sync_enabled;
             state.allow_pairing_requests = allow_pairing_initial;
+        });
+
+        let trust_watch = trust_store.clone();
+        let mut trust_rx = trust_store.subscribe();
+        let tray_trust = tray.clone();
+        tokio::spawn(async move {
+            while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
+                trust_rx.recv().await
+            {
+                let entries =
+                    tray::build_trusted_device_entries(&trust_watch.trusted_certificates());
+                tray_trust.update(|state| state.trusted_devices = entries);
+            }
         });
     }
 
@@ -509,6 +528,15 @@ pub async fn run_daemon(
                         );
                         if let Some(tray) = tray_handle.as_ref() {
                             tray.update(|state| state.clipboard_sync_enabled = next);
+                        }
+                    }
+                    TrayCommand::ForgetDevice { fingerprint } => {
+                        trust_cmd.remove_trusted(&fingerprint);
+                        tracing::info!("removed trusted device {fingerprint}");
+                        let entries =
+                            tray::build_trusted_device_entries(&trust_cmd.trusted_certificates());
+                        if let Some(tray) = tray_handle.as_ref() {
+                            tray.update(|state| state.trusted_devices = entries);
                         }
                     }
                     TrayCommand::SendFile {

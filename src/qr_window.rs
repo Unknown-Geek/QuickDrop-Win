@@ -6,8 +6,61 @@
 
 use crate::model::PairingUseCase;
 use crate::pairing::QrMatrix;
+use crate::ui_win::scale_dpi;
 #[cfg(windows)]
-use crate::ui_win::{apply_app_icons, load_app_icon, scale_dpi, system_dpi};
+use crate::ui_win::{
+    apply_app_icons, bring_window_to_front, centered_window_rect, create_ui_font, delete_font,
+    register_window_class, system_dpi, wide, window_dpi, window_frame_size,
+};
+
+/// Quiet-zone thickness in QR modules on each side of the matrix.
+pub const QR_QUIET_MODULES: i32 = 4;
+
+/// Computed integer-snapped QR popup geometry for a given DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QrLayout {
+    pub module_px: i32,
+    pub qr_size_px: i32,
+    pub qr_x: i32,
+    pub qr_y: i32,
+    pub client_w: i32,
+    pub client_h: i32,
+    pub btn_x: i32,
+    pub btn_y: i32,
+    pub btn_w: i32,
+    pub btn_h: i32,
+}
+
+/// Computes DPI-scaled QR popup layout with integer module sizing so every QR
+/// square aligns cleanly to device pixels (nearest-neighbor, no blur).
+pub fn compute_qr_layout(matrix_width: usize, dpi: i32) -> QrLayout {
+    let total_modules = (matrix_width as i32 + QR_QUIET_MODULES * 2).max(1);
+    let min_qr_px = scale_dpi(280, dpi);
+    let module_px = ((min_qr_px + total_modules - 1) / total_modules).max(1);
+    let qr_size_px = total_modules * module_px;
+
+    let client_w = (qr_size_px + scale_dpi(72, dpi)).max(scale_dpi(380, dpi));
+    let client_h = qr_size_px + scale_dpi(216, dpi);
+    let qr_x = (client_w - qr_size_px) / 2;
+    let qr_y = scale_dpi(104, dpi);
+    let btn_w = scale_dpi(120, dpi);
+    let btn_h = scale_dpi(32, dpi);
+    let btn_x = (client_w - btn_w) / 2;
+    let btn_y = client_h - scale_dpi(48, dpi);
+
+    QrLayout {
+        module_px,
+        qr_size_px,
+        qr_x,
+        qr_y,
+        client_w,
+        client_h,
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+    }
+}
 
 /// Data displayed inside the native QR pairing popup window.
 #[derive(Debug, Clone)]
@@ -46,12 +99,6 @@ impl QrWindowHandle {
 }
 
 #[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
-}
-
-#[cfg(windows)]
 fn use_case_label(use_case: PairingUseCase) -> &'static str {
     match use_case {
         PairingUseCase::NotificationSync => "Notification Sync",
@@ -70,40 +117,61 @@ pub fn show_qr_window(
     use std::sync::Arc;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-        SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, DT_CENTER, DT_SINGLELINE, DT_WORDBREAK,
-        HBRUSH, HFONT, PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
+        BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, SelectObject,
+        SetBkMode, SetTextColor, BLACK_BRUSH, DT_CENTER, DT_SINGLELINE, DT_WORDBREAK, HBRUSH,
+        HFONT, PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW,
-        PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
-        CREATESTRUCTW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDCANCEL, IDC_ARROW, MSG,
-        SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_APP,
-        WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER,
-        WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetDlgItem, GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage, SendMessageW,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW,
+        GWLP_USERDATA, IDCANCEL, MSG, SWP_NOACTIVATE, SWP_NOZORDER, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER,
+        WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
     };
 
     const WM_APP_CONFIRM_CLOSE: u32 = WM_APP + 10;
     const TIMER_PAIRING_TIMEOUT: usize = 1;
     const TIMEOUT_MS: u32 = 120_000;
     const ID_CANCEL_BTN: isize = IDCANCEL as isize;
-    const QUIET_MODULES: i32 = 4;
 
     struct QrWindowState {
         req: QrPopupRequest,
         on_cancel: Option<Box<dyn FnOnce() + Send>>,
         confirmed_close: bool,
         dpi: i32,
-        module_px: i32,
-        qr_x: i32,
-        qr_y: i32,
-        qr_size_px: i32,
+        layout: QrLayout,
         title_font: HFONT,
         body_font: HFONT,
         pin_font: HFONT,
+    }
+
+    unsafe fn apply_qr_dpi(hwnd: HWND, state: &mut QrWindowState, new_dpi: i32) {
+        let new_dpi = new_dpi.max(96);
+        state.dpi = new_dpi;
+        state.layout = compute_qr_layout(state.req.matrix.width, new_dpi);
+        delete_font(state.title_font);
+        delete_font(state.body_font);
+        delete_font(state.pin_font);
+        state.title_font = create_ui_font(19, new_dpi, 600);
+        state.body_font = create_ui_font(13, new_dpi, 400);
+        state.pin_font = create_ui_font(18, new_dpi, 700);
+        let cancel_btn = GetDlgItem(hwnd, ID_CANCEL_BTN as i32);
+        if !cancel_btn.is_null() {
+            SetWindowPos(
+                cancel_btn,
+                std::ptr::null_mut(),
+                state.layout.btn_x,
+                state.layout.btn_y,
+                state.layout.btn_w,
+                state.layout.btn_h,
+                SWP_NOZORDER,
+            );
+            if !state.body_font.is_null() {
+                SendMessageW(cancel_btn, WM_SETFONT, state.body_font as usize, 1);
+            }
+        }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -118,6 +186,33 @@ pub fn show_qr_window(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 0
             }
+            WM_DPICHANGED => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut QrWindowState;
+                if !ptr.is_null() {
+                    let state = &mut *ptr;
+                    let new_dpi = (wparam & 0xFFFF) as i32;
+                    apply_qr_dpi(hwnd, state, new_dpi);
+                    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+                    let (win_w, win_h) = window_frame_size(
+                        state.layout.client_w,
+                        state.layout.client_h,
+                        style,
+                        state.dpi,
+                    );
+                    let suggested = &*(lparam as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        win_w,
+                        win_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
+                0
+            }
             WM_PAINT => {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut QrWindowState;
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -127,6 +222,7 @@ pub fn show_qr_window(
                     let mut rc: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
                     let dpi = state.dpi;
+                    let layout = state.layout;
 
                     let white_brush = GetStockObject(WHITE_BRUSH) as HBRUSH;
                     let black_brush = GetStockObject(BLACK_BRUSH) as HBRUSH;
@@ -190,20 +286,20 @@ pub fn show_qr_window(
 
                     // Pure white quiet zone + crisp integer-scaled black squares via FillRect.
                     let qr_box = RECT {
-                        left: state.qr_x,
-                        top: state.qr_y,
-                        right: state.qr_x + state.qr_size_px,
-                        bottom: state.qr_y + state.qr_size_px,
+                        left: layout.qr_x,
+                        top: layout.qr_y,
+                        right: layout.qr_x + layout.qr_size_px,
+                        bottom: layout.qr_y + layout.qr_size_px,
                     };
                     FillRect(hdc, &qr_box, white_brush);
 
                     let w = state.req.matrix.width as i32;
-                    let m = state.module_px;
+                    let m = layout.module_px;
                     for my in 0..w {
                         for mx in 0..w {
                             if state.req.matrix.is_dark(mx as usize, my as usize) {
-                                let left = state.qr_x + (mx + QUIET_MODULES) * m;
-                                let top = state.qr_y + (my + QUIET_MODULES) * m;
+                                let left = layout.qr_x + (mx + QR_QUIET_MODULES) * m;
+                                let top = layout.qr_y + (my + QR_QUIET_MODULES) * m;
                                 let cell = RECT {
                                     left,
                                     top,
@@ -219,9 +315,9 @@ pub fn show_qr_window(
                     SetTextColor(hdc, 0x0066_5B52);
                     let mut hint_rc = RECT {
                         left: scale_dpi(24, dpi),
-                        top: state.qr_y + state.qr_size_px + scale_dpi(12, dpi),
+                        top: layout.qr_y + layout.qr_size_px + scale_dpi(12, dpi),
                         right: rc.right - scale_dpi(24, dpi),
-                        bottom: state.qr_y + state.qr_size_px + scale_dpi(54, dpi),
+                        bottom: layout.qr_y + layout.qr_size_px + scale_dpi(54, dpi),
                     };
                     let hint = wide("Scan this QR code in QuickDrop on your phone to finish pairing (expires in 2 minutes).");
                     DrawTextW(
@@ -278,15 +374,9 @@ pub fn show_qr_window(
                             cancel();
                         }
                     }
-                    if !state.title_font.is_null() {
-                        DeleteObject(state.title_font as _);
-                    }
-                    if !state.body_font.is_null() {
-                        DeleteObject(state.body_font as _);
-                    }
-                    if !state.pin_font.is_null() {
-                        DeleteObject(state.pin_font as _);
-                    }
+                    delete_font(state.title_font);
+                    delete_font(state.body_font);
+                    delete_font(state.pin_font);
                 }
                 0
             }
@@ -298,116 +388,33 @@ pub fn show_qr_window(
     let hwnd_for_thread = hwnd_slot.clone();
 
     std::thread::spawn(move || unsafe {
-        let dpi = system_dpi();
-
+        let initial_dpi = system_dpi();
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class_name = wide("QuickDropPairingQrWindow");
-        let wc = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: load_app_icon(hinstance, false),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(WHITE_BRUSH) as _,
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr(),
-        };
-        RegisterClassW(&wc);
+        let class_name =
+            register_window_class(hinstance, "QuickDropPairingQrWindow", Some(wnd_proc));
 
-        let total_modules = (req.matrix.width as i32 + QUIET_MODULES * 2).max(1);
-        let min_qr_px = scale_dpi(280, dpi);
-        let module_px = ((min_qr_px + total_modules - 1) / total_modules).max(1);
-        let qr_size_px = total_modules * module_px;
-
-        let client_w = (qr_size_px + scale_dpi(72, dpi)).max(scale_dpi(380, dpi));
-        let client_h = qr_size_px + scale_dpi(216, dpi);
-        let qr_x = (client_w - qr_size_px) / 2;
-        let qr_y = scale_dpi(104, dpi);
-
+        let initial_layout = compute_qr_layout(req.matrix.width, initial_dpi);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut win_rc = RECT {
-            left: 0,
-            top: 0,
-            right: client_w,
-            bottom: client_h,
-        };
-        AdjustWindowRectEx(&mut win_rc, style, 0, 0);
-        let win_w = win_rc.right - win_rc.left;
-        let win_h = win_rc.bottom - win_rc.top;
-
-        let font_face = wide("Segoe UI");
-        let title_font = CreateFontW(
-            -scale_dpi(19, dpi),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            font_face.as_ptr(),
-        );
-        let body_font = CreateFontW(
-            -scale_dpi(13, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            font_face.as_ptr(),
-        );
-        let pin_font = CreateFontW(
-            -scale_dpi(18, dpi),
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            font_face.as_ptr(),
+        let (pos_x, pos_y, win_w, win_h) = centered_window_rect(
+            initial_layout.client_w,
+            initial_layout.client_h,
+            style,
+            initial_dpi,
         );
 
         let state = Box::new(QrWindowState {
             req,
             on_cancel: Some(Box::new(on_cancel)),
             confirmed_close: false,
-            dpi,
-            module_px,
-            qr_x,
-            qr_y,
-            qr_size_px,
-            title_font,
-            body_font,
-            pin_font,
+            dpi: initial_dpi,
+            layout: initial_layout,
+            title_font: create_ui_font(19, initial_dpi, 600),
+            body_font: create_ui_font(13, initial_dpi, 400),
+            pin_font: create_ui_font(18, initial_dpi, 700),
         });
         let state_ptr = Box::into_raw(state);
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let pos_x = ((screen_w - win_w) / 2).max(0);
-        let pos_y = ((screen_h - win_h) / 2).max(0);
         let win_title = wide("QuickDrop — Pair Device");
-
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -427,66 +434,51 @@ pub fn show_qr_window(
             if let Some(cancel) = recovered.on_cancel.take() {
                 cancel();
             }
-            if !recovered.title_font.is_null() {
-                DeleteObject(recovered.title_font as _);
-            }
-            if !recovered.body_font.is_null() {
-                DeleteObject(recovered.body_font as _);
-            }
-            if !recovered.pin_font.is_null() {
-                DeleteObject(recovered.pin_font as _);
-            }
+            delete_font(recovered.title_font);
+            delete_font(recovered.body_font);
+            delete_font(recovered.pin_font);
             return;
         }
         apply_app_icons(hwnd, hinstance);
 
+        let actual_dpi = window_dpi(hwnd);
+        if actual_dpi != initial_dpi {
+            let state_ref = &mut *state_ptr;
+            apply_qr_dpi(hwnd, state_ref, actual_dpi);
+            let (nx, ny, nw, nh) = centered_window_rect(
+                state_ref.layout.client_w,
+                state_ref.layout.client_h,
+                style,
+                actual_dpi,
+            );
+            SetWindowPos(hwnd, std::ptr::null_mut(), nx, ny, nw, nh, SWP_NOZORDER);
+        }
+
+        let state_ref = &*state_ptr;
         let btn_class = wide("BUTTON");
         let btn_text = wide("Cancel");
-        let btn_w = scale_dpi(120, dpi);
-        let btn_h = scale_dpi(32, dpi);
-        let btn_x = (client_w - btn_w) / 2;
-        let btn_y = client_h - scale_dpi(48, dpi);
         let cancel_btn = CreateWindowExW(
             0,
             btn_class.as_ptr(),
             btn_text.as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-            btn_x,
-            btn_y,
-            btn_w,
-            btn_h,
+            state_ref.layout.btn_x,
+            state_ref.layout.btn_y,
+            state_ref.layout.btn_w,
+            state_ref.layout.btn_h,
             hwnd,
             ID_CANCEL_BTN as _,
             hinstance,
             std::ptr::null(),
         );
-        if !cancel_btn.is_null() && !body_font.is_null() {
-            SendMessageW(cancel_btn, WM_SETFONT, body_font as usize, 1);
+        if !cancel_btn.is_null() && !state_ref.body_font.is_null() {
+            SendMessageW(cancel_btn, WM_SETFONT, state_ref.body_font as usize, 1);
         }
 
         SetTimer(hwnd, TIMER_PAIRING_TIMEOUT, TIMEOUT_MS, None);
         hwnd_for_thread.store(hwnd as isize, Ordering::SeqCst);
 
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetForegroundWindow(hwnd);
+        bring_window_to_front(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -505,4 +497,24 @@ pub fn show_qr_window(
     _on_cancel: impl FnOnce() + Send + 'static,
 ) -> QrWindowHandle {
     QrWindowHandle::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_qr_layout, scale_dpi, QR_QUIET_MODULES};
+
+    #[test]
+    fn qr_layout_uses_integer_module_scaling_across_dpis() {
+        for (dpi, expected_min_qr) in [(96, 280), (120, 350), (144, 420), (192, 560)] {
+            let layout = compute_qr_layout(33, dpi);
+            let total_modules = 33 + QR_QUIET_MODULES * 2;
+            assert_eq!(layout.qr_size_px, total_modules * layout.module_px);
+            assert!(layout.qr_size_px >= expected_min_qr);
+            assert_eq!(layout.qr_size_px % total_modules, 0);
+            assert!(layout.client_w >= layout.qr_size_px);
+            assert!(layout.client_w >= scale_dpi(380, dpi));
+            assert!(layout.btn_y >= layout.qr_y + layout.qr_size_px);
+            assert!(layout.btn_y + layout.btn_h <= layout.client_h);
+        }
+    }
 }

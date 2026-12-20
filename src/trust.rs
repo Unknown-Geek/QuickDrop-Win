@@ -447,4 +447,35 @@ mod tests {
         assert_eq!(&raw[..4], b"QDP1");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn remove_trusted_persists_deletion_and_notifies_subscribers() {
+        let dir = std::env::temp_dir().join(format!(
+            "quickdrop-trust-remove-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trusted_devices.bin");
+        let id_a = "11".repeat(6);
+        let id_b = "22".repeat(6);
+
+        let store = TrustStore::load(&path).unwrap();
+        let mut rx = store.subscribe();
+        store.add_trusted(&cert(0x11), &device(), &[PairingUseCase::ClipboardSync]);
+        store.add_trusted(&cert(0x22), &device(), &[PairingUseCase::NotificationSync]);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+
+        store.remove_trusted(&id_a.to_ascii_uppercase());
+        assert!(rx.try_recv().is_ok());
+        assert!(store.trusted_certificate(&id_a).is_none());
+        assert!(store.trusted_certificate(&id_b).is_some());
+
+        // Reloading from disk confirms removal persisted without losing other devices.
+        let reloaded = TrustStore::load(&path).unwrap();
+        assert!(reloaded.trusted_certificate(&id_a).is_none());
+        assert!(reloaded.has_use_case_grant(PairingUseCase::NotificationSync, Some(&id_b)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
