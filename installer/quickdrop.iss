@@ -58,6 +58,7 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: none; V
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Send with QuickDrop"; Flags: uninsdeletevalue; Tasks: explorersend
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\quickdrop-win.exe"; Flags: uninsdeletevalue; Tasks: explorersend
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Flags: uninsdeletevalue; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Flags: uninsdeletevalue; Tasks: explorersend
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\command"; ValueType: none; Flags: deletekey; Tasks: explorersend
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\shell\00_scan"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Choose Device (Scan)..."; Flags: uninsdeletekey; Tasks: explorersend
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\shell\00_scan\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quickdrop-win.exe"" --send ""%1"""; Flags: uninsdeletekey; Tasks: explorersend

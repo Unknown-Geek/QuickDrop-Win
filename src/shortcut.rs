@@ -358,10 +358,13 @@ fn sync_explorer_send_peers_inner(
     };
 
     // Parent cascading key: `MUIVerb` + empty `SubCommands` + no `(Default)`.
+    // `MultiSelectModel=Single` avoids Windows spawning one process per file on
+    // multi-select; users can use `Send to -> QuickDrop` for multi-file sends.
     delete_default_value(EXPLORER_SHELL_KEY);
     set_reg_sz(EXPLORER_SHELL_KEY, Some("MUIVerb"), EXPLORER_SEND_LABEL)?;
     set_reg_sz(EXPLORER_SHELL_KEY, Some("Icon"), &exe_str)?;
     set_reg_sz(EXPLORER_SHELL_KEY, Some("SubCommands"), "")?;
+    set_reg_sz(EXPLORER_SHELL_KEY, Some("MultiSelectModel"), "Single")?;
 
     // Remove legacy flat `command` subkey if upgrading from a pre-cascading build.
     let legacy_cmd_w = wide(&format!(r"{EXPLORER_SHELL_KEY}\command"));

@@ -20,8 +20,8 @@ use crate::pairing::PairingMode;
 use crate::protocol::{ConsentPromptRequest, IncomingEvent, SessionConfig};
 use crate::tray::{TrayCommand, TrayConsentInfo, TrayController, TrayState};
 use crate::{
-    clipboard, clipboard_sync, endpoint_info, identity, mdns, notify, pairing, protocol, qr_window,
-    settings, shortcut, storage, transfer, tray, trust, ui_win,
+    clipboard, clipboard_sync, endpoint_info, identity, mdns, notify, pairing, protocol, settings,
+    shortcut, storage, transfer, tray, trust, ui,
 };
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -311,7 +311,7 @@ pub async fn run_daemon(
         PairingMode::Disabled
     )));
     let active_pairing = pairing::ActivePairingGuard::default();
-    let active_qr_window: Arc<Mutex<Option<(u64, qr_window::QrWindowHandle)>>> =
+    let active_qr_window: Arc<Mutex<Option<(u64, ui::QrWindowHandle)>>> =
         Arc::new(Mutex::new(None));
 
     let port_path = storage::app_data_dir().join("listen_port.txt");
@@ -598,7 +598,7 @@ pub async fn run_daemon(
                 };
                 tray.update(|state| state.pending_consent = Some(info));
                 let tray_after = tray.clone();
-                let dialog_req = ui_win::ConsentDialogRequest {
+                let dialog_req = ui::ConsentDialogRequest {
                     device_name: req.device_name,
                     pin_code: req.pin_code,
                     description: req.description,
@@ -606,7 +606,7 @@ pub async fn run_daemon(
                 };
                 let response_tx = req.response_tx;
                 std::thread::spawn(move || {
-                    let decision = ui_win::show_consent_dialog(dialog_req);
+                    let decision = ui::show_consent_dialog(dialog_req);
                     tray_after.update(|state| state.pending_consent = None);
                     let _ = response_tx.send(decision);
                 });
@@ -914,8 +914,8 @@ pub async fn run_daemon(
                                     let active_pairing_cancel = active_pairing_conn.clone();
                                     let active_qr_cancel = active_qr_conn.clone();
                                     let trust_cancel = trust_for_qr.clone();
-                                    let handle = qr_window::show_qr_window(
-                                        qr_window::QrPopupRequest {
+                                    let handle = ui::show_qr_window(
+                                        ui::QrPopupRequest {
                                             device_name,
                                             use_case,
                                             pin_code,

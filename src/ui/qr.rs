@@ -4,14 +4,14 @@
 //! squares on a white background with a 4-module quiet zone) so phone cameras
 //! focus immediately without relying on Tauri, Slint, or a webview.
 
-use crate::model::PairingUseCase;
-use crate::pairing::QrMatrix;
-use crate::ui_win::scale_dpi;
+use super::dpi::scale_dpi;
 #[cfg(windows)]
-use crate::ui_win::{
+use super::dpi::{
     apply_app_icons, bring_window_to_front, centered_window_rect, create_ui_font, delete_font,
     register_window_class, system_dpi, wide, window_dpi, window_frame_size,
 };
+use crate::model::PairingUseCase;
+use crate::pairing::QrMatrix;
 
 /// Quiet-zone thickness in QR modules on each side of the matrix.
 pub const QR_QUIET_MODULES: i32 = 4;
