@@ -15,15 +15,16 @@ pub struct ConsentDialogRequest {
     pub allows_trust: bool,
 }
 
-#[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
+/// Scales a logical pixel measurement designed for 96 DPI using rounded
+/// integer arithmetic: `(px_96 * dpi + 48) / 96` (clamping `dpi` to >= 96).
+pub fn scale_dpi(px_96: i32, dpi: i32) -> i32 {
+    (px_96 * dpi.max(96) + 48) / 96
 }
 
 #[cfg(windows)]
-pub(crate) fn scale_dpi(px_96: i32, dpi: i32) -> i32 {
-    (px_96 * dpi.max(96) + 48) / 96
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
 }
 
 #[cfg(windows)]
@@ -37,6 +38,20 @@ pub(crate) unsafe fn system_dpi() -> i32 {
         d.max(96)
     } else {
         96
+    }
+}
+
+/// Returns the active per-monitor DPI for `hwnd` via `GetDpiForWindow`,
+/// falling back to [`system_dpi`] if `GetDpiForWindow` returns `0`.
+#[cfg(windows)]
+pub(crate) unsafe fn window_dpi(hwnd: windows_sys::Win32::Foundation::HWND) -> i32 {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+
+    let dpi = GetDpiForWindow(hwnd) as i32;
+    if dpi > 0 {
+        dpi.max(96)
+    } else {
+        system_dpi()
     }
 }
 
@@ -89,6 +104,150 @@ pub(crate) unsafe fn apply_app_icons(
     }
 }
 
+/// Registers a white-background Win32 popup window class using the embedded
+/// QuickDrop icon and standard arrow cursor, returning the null-terminated
+/// UTF-16 class name for `CreateWindowExW`.
+#[cfg(windows)]
+pub(crate) unsafe fn register_window_class(
+    hinstance: windows_sys::Win32::Foundation::HINSTANCE,
+    class_name: &str,
+    wnd_proc: windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC,
+) -> Vec<u16> {
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, WHITE_BRUSH};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        LoadCursorW, RegisterClassW, IDC_ARROW, WNDCLASSW,
+    };
+
+    let name = wide(class_name);
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: wnd_proc,
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: load_app_icon(hinstance, false),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: GetStockObject(WHITE_BRUSH) as _,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+    name
+}
+
+/// Creates a DPI-scaled `Segoe UI` font handle.
+#[cfg(windows)]
+pub(crate) unsafe fn create_ui_font(
+    px_96: i32,
+    dpi: i32,
+    weight: i32,
+) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    use windows_sys::Win32::Graphics::Gdi::CreateFontW;
+
+    let font_face = wide("Segoe UI");
+    CreateFontW(
+        -scale_dpi(px_96, dpi),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        font_face.as_ptr(),
+    )
+}
+
+/// Safely deletes a GDI font handle when non-null.
+#[cfg(windows)]
+pub(crate) unsafe fn delete_font(font: windows_sys::Win32::Graphics::Gdi::HFONT) {
+    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+
+    if !font.is_null() {
+        DeleteObject(font as _);
+    }
+}
+
+/// Computes the outer window `(width, height)` for a desired client size at
+/// `dpi` using `AdjustWindowRectExForDpi`.
+#[cfg(windows)]
+pub(crate) unsafe fn window_frame_size(
+    client_w: i32,
+    client_h: i32,
+    style: u32,
+    dpi: i32,
+) -> (i32, i32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx;
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    if AdjustWindowRectExForDpi(&mut rc, style, 0, 0, dpi.max(96) as u32) == 0 {
+        AdjustWindowRectEx(&mut rc, style, 0, 0);
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+/// Computes centered `(x, y, width, height)` coordinates on the primary screen
+/// for a popup window with the given client dimensions at `dpi`.
+#[cfg(windows)]
+pub(crate) unsafe fn centered_window_rect(
+    client_w: i32,
+    client_h: i32,
+    style: u32,
+    dpi: i32,
+) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let (win_w, win_h) = window_frame_size(client_w, client_h, style, dpi);
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let pos_x = ((screen_w - win_w) / 2).max(0);
+    let pos_y = ((screen_h - win_h) / 2).max(0);
+    (pos_x, pos_y, win_w, win_h)
+}
+
+/// Displays a popup window and briefly promotes it to topmost so it reliably
+/// surfaces above existing windows without staying permanently pinned.
+#[cfg(windows)]
+pub(crate) unsafe fn bring_window_to_front(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+    };
+
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    SetWindowPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    let _ = SetForegroundWindow(hwnd);
+}
+
 /// Shows a native foreground Win32 approval dialog for an untrusted inbound
 /// file, text, URL, or Wi-Fi transfer with the 4-digit PIN and buttons for
 /// **Accept & Trust**, **Accept Once**, and **Decline**.
@@ -96,19 +255,16 @@ pub(crate) unsafe fn apply_app_icons(
 pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, GetStockObject, SelectObject,
-        SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_WORDBREAK, HFONT, PAINTSTRUCT,
-        TRANSPARENT, WHITE_BRUSH,
+        BeginPaint, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+        DT_CENTER, DT_SINGLELINE, DT_WORDBREAK, HFONT, PAINTSTRUCT, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW,
-        PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
-        CREATESTRUCTW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND,
-        WM_CREATE, WM_DESTROY, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetDlgItem, GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage, SendMessageW,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW,
+        GWLP_USERDATA, MSG, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_CREATE,
+        WM_DESTROY, WM_DPICHANGED, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WS_CAPTION,
         WS_CHILD, WS_DISABLED, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
     };
 
@@ -127,6 +283,37 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
         pin_font: HFONT,
     }
 
+    unsafe fn layout_consent_buttons(hwnd: HWND, dpi: i32, body_font: HFONT) {
+        let btn_y = scale_dpi(156, dpi);
+        let btn_h = scale_dpi(34, dpi);
+        let buttons = [
+            (scale_dpi(22, dpi), scale_dpi(134, dpi), ID_ACCEPT_TRUST),
+            (scale_dpi(166, dpi), scale_dpi(120, dpi), ID_ACCEPT_ONCE),
+            (scale_dpi(296, dpi), scale_dpi(112, dpi), ID_DECLINE),
+        ];
+        for (x, w, id) in buttons {
+            let btn = GetDlgItem(hwnd, id as i32);
+            if !btn.is_null() {
+                SetWindowPos(btn, std::ptr::null_mut(), x, btn_y, w, btn_h, SWP_NOZORDER);
+                if !body_font.is_null() {
+                    SendMessageW(btn, WM_SETFONT, body_font as usize, 1);
+                }
+            }
+        }
+    }
+
+    unsafe fn apply_consent_dpi(hwnd: HWND, state: &mut ConsentState, new_dpi: i32) {
+        let new_dpi = new_dpi.max(96);
+        state.dpi = new_dpi;
+        delete_font(state.title_font);
+        delete_font(state.body_font);
+        delete_font(state.pin_font);
+        state.title_font = create_ui_font(19, new_dpi, 600);
+        state.body_font = create_ui_font(13, new_dpi, 400);
+        state.pin_font = create_ui_font(24, new_dpi, 700);
+        layout_consent_buttons(hwnd, new_dpi, state.body_font);
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -137,6 +324,32 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             WM_CREATE => {
                 let cs = &*(lparam as *const CREATESTRUCTW);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                0
+            }
+            WM_DPICHANGED => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ConsentState;
+                if !ptr.is_null() {
+                    let new_dpi = (wparam & 0xFFFF) as i32;
+                    apply_consent_dpi(hwnd, &mut *ptr, new_dpi);
+                    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+                    let (win_w, win_h) = window_frame_size(
+                        scale_dpi(430, new_dpi),
+                        scale_dpi(208, new_dpi),
+                        style,
+                        new_dpi,
+                    );
+                    let suggested = &*(lparam as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        win_w,
+                        win_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
                 0
             }
             WM_PAINT => {
@@ -261,72 +474,9 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
     }
 
     unsafe {
-        let dpi = system_dpi();
+        let initial_dpi = system_dpi();
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class_name = wide("QuickDropConsentWindow");
-        let wc = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: load_app_icon(hinstance, false),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(WHITE_BRUSH) as _,
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr(),
-        };
-        RegisterClassW(&wc);
-
-        let font_face = wide("Segoe UI");
-        let title_font = CreateFontW(
-            -scale_dpi(19, dpi),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            font_face.as_ptr(),
-        );
-        let body_font = CreateFontW(
-            -scale_dpi(13, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            font_face.as_ptr(),
-        );
-        let pin_font = CreateFontW(
-            -scale_dpi(24, dpi),
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            font_face.as_ptr(),
-        );
+        let class_name = register_window_class(hinstance, "QuickDropConsentWindow", Some(wnd_proc));
 
         let mut state = ConsentState {
             req,
@@ -334,28 +484,19 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                 accept: false,
                 trust_device: false,
             },
-            dpi,
-            title_font,
-            body_font,
-            pin_font,
+            dpi: initial_dpi,
+            title_font: create_ui_font(19, initial_dpi, 600),
+            body_font: create_ui_font(13, initial_dpi, 400),
+            pin_font: create_ui_font(24, initial_dpi, 700),
         };
 
-        let client_w = scale_dpi(430, dpi);
-        let client_h = scale_dpi(208, dpi);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut win_rc = RECT {
-            left: 0,
-            top: 0,
-            right: client_w,
-            bottom: client_h,
-        };
-        AdjustWindowRectEx(&mut win_rc, style, 0, 0);
-        let win_w = win_rc.right - win_rc.left;
-        let win_h = win_rc.bottom - win_rc.top;
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let pos_x = ((screen_w - win_w) / 2).max(0);
-        let pos_y = ((screen_h - win_h) / 2).max(0);
+        let (pos_x, pos_y, win_w, win_h) = centered_window_rect(
+            scale_dpi(430, initial_dpi),
+            scale_dpi(208, initial_dpi),
+            style,
+            initial_dpi,
+        );
         let win_title = wide("QuickDrop — Incoming Transfer");
 
         let hwnd = CreateWindowExW(
@@ -373,15 +514,9 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             (&mut state as *mut ConsentState) as _,
         );
         if hwnd.is_null() {
-            if !title_font.is_null() {
-                DeleteObject(title_font as _);
-            }
-            if !body_font.is_null() {
-                DeleteObject(body_font as _);
-            }
-            if !pin_font.is_null() {
-                DeleteObject(pin_font as _);
-            }
+            delete_font(state.title_font);
+            delete_font(state.body_font);
+            delete_font(state.pin_font);
             return ConsentDecision {
                 accept: false,
                 trust_device: false,
@@ -389,27 +524,39 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
         }
         apply_app_icons(hwnd, hinstance);
 
+        let actual_dpi = window_dpi(hwnd);
+        if actual_dpi != initial_dpi {
+            apply_consent_dpi(hwnd, &mut state, actual_dpi);
+            let (nx, ny, nw, nh) = centered_window_rect(
+                scale_dpi(430, actual_dpi),
+                scale_dpi(208, actual_dpi),
+                style,
+                actual_dpi,
+            );
+            SetWindowPos(hwnd, std::ptr::null_mut(), nx, ny, nw, nh, SWP_NOZORDER);
+        }
+
         let btn_class = wide("BUTTON");
-        let btn_y = scale_dpi(156, dpi);
-        let btn_h = scale_dpi(34, dpi);
+        let btn_y = scale_dpi(156, state.dpi);
+        let btn_h = scale_dpi(34, state.dpi);
         let buttons = [
             (
-                scale_dpi(22, dpi),
-                scale_dpi(134, dpi),
+                scale_dpi(22, state.dpi),
+                scale_dpi(134, state.dpi),
                 ID_ACCEPT_TRUST,
                 "Accept && Trust",
                 state.req.allows_trust,
             ),
             (
-                scale_dpi(166, dpi),
-                scale_dpi(120, dpi),
+                scale_dpi(166, state.dpi),
+                scale_dpi(120, state.dpi),
                 ID_ACCEPT_ONCE,
                 "Accept Once",
                 true,
             ),
             (
-                scale_dpi(296, dpi),
-                scale_dpi(112, dpi),
+                scale_dpi(296, state.dpi),
+                scale_dpi(112, state.dpi),
                 ID_DECLINE,
                 "Decline",
                 true,
@@ -417,7 +564,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
         ];
         for (x, w, id, label, enabled) in buttons {
             let text = wide(label);
-            let style = if enabled {
+            let btn_style = if enabled {
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32
             } else {
                 WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON as u32
@@ -426,7 +573,7 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                 0,
                 btn_class.as_ptr(),
                 text.as_ptr(),
-                style,
+                btn_style,
                 x,
                 btn_y,
                 w,
@@ -436,32 +583,13 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
                 hinstance,
                 std::ptr::null(),
             );
-            if !btn.is_null() && !body_font.is_null() {
-                SendMessageW(btn, WM_SETFONT, body_font as usize, 1);
+            if !btn.is_null() && !state.body_font.is_null() {
+                SendMessageW(btn, WM_SETFONT, state.body_font as usize, 1);
             }
         }
 
         SetTimer(hwnd, TIMER_CONSENT_TIMEOUT, TIMEOUT_MS, None);
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetForegroundWindow(hwnd);
+        bring_window_to_front(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -469,15 +597,9 @@ pub fn show_consent_dialog(req: ConsentDialogRequest) -> ConsentDecision {
             DispatchMessageW(&msg);
         }
 
-        if !title_font.is_null() {
-            DeleteObject(title_font as _);
-        }
-        if !body_font.is_null() {
-            DeleteObject(body_font as _);
-        }
-        if !pin_font.is_null() {
-            DeleteObject(pin_font as _);
-        }
+        delete_font(state.title_font);
+        delete_font(state.body_font);
+        delete_font(state.pin_font);
         state.decision
     }
 }
@@ -561,22 +683,57 @@ pub fn show_already_running_dialog() {
     }
 }
 
-#[cfg(all(test, windows))]
+/// Shows a native Yes/No confirmation prompt before removing a trusted device.
+pub fn confirm_forget_device_dialog(device_name: &str, short_fp: &str) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
+            MB_YESNO,
+        };
+        let text = wide(&format!(
+            "Forget \"{device_name}\" ({short_fp})?\n\nYou will need to verify a PIN or scan a QR code again before it can sync clipboard, notifications, or auto-accept transfers."
+        ));
+        let title = wide("QuickDrop — Forget Trusted Device");
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+        ) == IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device_name, short_fp);
+        false
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{acquire_single_instance_named, scale_dpi};
+    use super::scale_dpi;
 
     #[test]
-    fn scale_dpi_handles_standard_windows_scales() {
+    fn scale_dpi_handles_standard_windows_scales_and_rounding() {
         assert_eq!(scale_dpi(100, 96), 100);
         assert_eq!(scale_dpi(100, 120), 125);
         assert_eq!(scale_dpi(100, 144), 150);
         assert_eq!(scale_dpi(100, 192), 200);
+        // Rounded integer arithmetic `(px * dpi + 48) / 96`.
+        assert_eq!(scale_dpi(13, 120), 16);
+        assert_eq!(scale_dpi(19, 120), 24);
+        assert_eq!(scale_dpi(280, 120), 350);
+        assert_eq!(scale_dpi(280, 144), 420);
+        assert_eq!(scale_dpi(280, 192), 560);
         // Sub-96 values clamp cleanly to 96 DPI.
         assert_eq!(scale_dpi(100, 72), 100);
     }
 
+    #[cfg(windows)]
     #[test]
     fn single_instance_mutex_blocks_second_holder_until_dropped() {
+        use super::acquire_single_instance_named;
+
         let name = format!(
             "Local\\QuickDrop.Windows.Test.{}.{}",
             std::process::id(),

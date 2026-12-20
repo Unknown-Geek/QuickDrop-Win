@@ -119,7 +119,8 @@ pub struct DaemonContext {
 
 fn peer_menu_entries(registry: &mdns::PeerRegistry) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = registry
-        .values()
+        .visible_menu_peers()
+        .into_iter()
         .map(|peer| {
             let label = format!(
                 "{} {} ({})",
@@ -174,6 +175,9 @@ pub fn run_daemon_entrypoint(opts: CliOptions, ctx: DaemonContext) -> Result<()>
     let initial_state = TrayState {
         port: 0,
         peers: Vec::new(),
+        trusted_devices: tray::build_trusted_device_entries(
+            &ctx.trust_store.trusted_certificates(),
+        ),
         clipboard_sync_enabled: clipboard_sync_enabled_initial,
         allow_pairing_requests: allow_pairing_initial,
         pending_consent: None,
@@ -312,10 +316,26 @@ pub async fn run_daemon(
 
     if let Some(tray) = tray.as_ref() {
         let allow_pairing_initial = allow_pairing_state.load(Ordering::Relaxed);
+        let trusted_initial =
+            tray::build_trusted_device_entries(&trust_store.trusted_certificates());
         tray.update(|state| {
             state.port = port;
+            state.trusted_devices = trusted_initial;
             state.clipboard_sync_enabled = settings.clipboard_sync_enabled;
             state.allow_pairing_requests = allow_pairing_initial;
+        });
+
+        let trust_watch = trust_store.clone();
+        let mut trust_rx = trust_store.subscribe();
+        let tray_trust = tray.clone();
+        tokio::spawn(async move {
+            while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
+                trust_rx.recv().await
+            {
+                let entries =
+                    tray::build_trusted_device_entries(&trust_watch.trusted_certificates());
+                tray_trust.update(|state| state.trusted_devices = entries);
+            }
         });
     }
 
@@ -339,9 +359,26 @@ pub async fn run_daemon(
     let peers_writer = peers.clone();
     let tray_peers = tray.clone();
     tokio::spawn(async move {
+        let mut attempted_lookups: std::collections::HashSet<(String, String, Ipv4Addr)> =
+            std::collections::HashSet::new();
+        let cached_hostnames: Arc<Mutex<std::collections::HashMap<Ipv4Addr, String>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+
         while let Some(event) = peer_rx.recv().await {
             match event {
                 mdns::PeerEvent::Discovered(peer) => {
+                    let lookup_target = if !peer.info.is_quickdrop_peer
+                        && peer.info.name.as_deref() == Some(mdns::UNNAMED_PEER_FALLBACK)
+                    {
+                        peer.all_addrs().into_iter().find_map(|addr| match addr {
+                            SocketAddr::V4(v4) if !v4.ip().is_loopback() => {
+                                Some((peer.endpoint_id.clone(), peer.fullname.clone(), *v4.ip()))
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
                     tracing::info!(
                         "discovered peer: {} (id={}) type={:?} addr={} addrs={:?} quickdrop={} kid={:?} nsync={} cliprecv={}",
                         peer.info.display_name(),
@@ -356,10 +393,58 @@ pub async fn run_daemon(
                     );
                     let mut guard = peers_writer.write().await;
                     guard.upsert(peer);
+                    if let Some((ref id, ref fullname, ipv4)) = lookup_target {
+                        let cached = cached_hostnames
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&ipv4).cloned());
+                        if let Some(name) = cached {
+                            guard.update_unnamed_peer_name(id, fullname, name);
+                        }
+                    }
                     let snapshot = peer_menu_entries(&guard);
                     drop(guard);
                     if let Some(tray) = tray_peers.as_ref() {
                         tray.update(|state| state.peers = snapshot);
+                    }
+
+                    if let Some((id, fullname, ipv4)) = lookup_target {
+                        let already_cached = cached_hostnames
+                            .lock()
+                            .map(|map| map.contains_key(&ipv4))
+                            .unwrap_or(false);
+                        if !already_cached
+                            && attempted_lookups.insert((id.clone(), fullname.clone(), ipv4))
+                        {
+                            let peers_lookup = peers_writer.clone();
+                            let tray_lookup = tray_peers.clone();
+                            let cache_lookup = cached_hostnames.clone();
+                            tokio::spawn(async move {
+                                let resolved = tokio::task::spawn_blocking(move || {
+                                    mdns::reverse_lookup_ipv4_name(ipv4)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                let Some(name) = resolved else {
+                                    return;
+                                };
+                                if let Ok(mut map) = cache_lookup.lock() {
+                                    map.insert(ipv4, name.clone());
+                                }
+                                let mut guard = peers_lookup.write().await;
+                                if guard.update_unnamed_peer_name(&id, &fullname, name.clone()) {
+                                    tracing::debug!(
+                                        "resolved unnamed peer {id} ({ipv4}) -> {name:?}"
+                                    );
+                                    let snapshot = peer_menu_entries(&guard);
+                                    drop(guard);
+                                    if let Some(tray) = tray_lookup.as_ref() {
+                                        tray.update(|state| state.peers = snapshot);
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
                 mdns::PeerEvent::Removed { fullname } => {
@@ -381,6 +466,10 @@ pub async fn run_daemon(
                     }
                 }
                 mdns::PeerEvent::Cleared => {
+                    attempted_lookups.clear();
+                    if let Ok(mut map) = cached_hostnames.lock() {
+                        map.clear();
+                    }
                     let mut guard = peers_writer.write().await;
                     if !guard.is_empty() {
                         tracing::info!(
@@ -509,6 +598,15 @@ pub async fn run_daemon(
                         );
                         if let Some(tray) = tray_handle.as_ref() {
                             tray.update(|state| state.clipboard_sync_enabled = next);
+                        }
+                    }
+                    TrayCommand::ForgetDevice { fingerprint } => {
+                        trust_cmd.remove_trusted(&fingerprint);
+                        tracing::info!("removed trusted device {fingerprint}");
+                        let entries =
+                            tray::build_trusted_device_entries(&trust_cmd.trusted_certificates());
+                        if let Some(tray) = tray_handle.as_ref() {
+                            tray.update(|state| state.trusted_devices = entries);
                         }
                     }
                     TrayCommand::SendFile {
