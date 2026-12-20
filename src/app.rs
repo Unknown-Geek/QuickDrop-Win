@@ -380,6 +380,20 @@ pub async fn run_daemon(
                         tracing::debug!("ignoring mDNS removal for untracked service {fullname}");
                     }
                 }
+                mdns::PeerEvent::Cleared => {
+                    let mut guard = peers_writer.write().await;
+                    if !guard.is_empty() {
+                        tracing::info!(
+                            "clearing {} stale peer(s) after network/power change",
+                            guard.len()
+                        );
+                        guard.clear_peers();
+                        drop(guard);
+                        if let Some(tray) = tray_peers.as_ref() {
+                            tray.update(|state| state.peers.clear());
+                        }
+                    }
+                }
             }
         }
     });

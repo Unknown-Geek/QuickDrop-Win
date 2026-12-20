@@ -10,10 +10,11 @@
 //!   - `qd_kid`: lowercase hex 6-byte public key fingerprint
 //!   - `qd_caps`: comma-separated capabilities (`nsync1`, `cliprecv1`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -69,11 +70,16 @@ impl PeerDevice {
     }
 }
 
-/// Discovery events forwarded from the mDNS background thread to `main.rs`.
+/// Discovery events forwarded from the mDNS background thread to `app.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEvent {
     Discovered(PeerDevice),
-    Removed { fullname: String },
+    Removed {
+        fullname: String,
+    },
+    /// Emitted when the active network changes or the system wakes from sleep
+    /// so stale peers from the prior network are cleared before re-browsing.
+    Cleared,
 }
 
 /// Active peer registry keyed by endpoint ID, matching Swift's
@@ -207,6 +213,14 @@ impl PeerRegistry {
         self.peers
             .values()
             .find(|peer| peer.info.key_fingerprint.as_deref() == Some(normalized.as_str()))
+    }
+
+    /// Clears all discovered peers and cached network addresses (called when
+    /// the local network changes or the system resumes from sleep).
+    pub fn clear_peers(&mut self) {
+        self.peers.clear();
+        self.observed_addrs.clear();
+        self.preferred_addrs.clear();
     }
 }
 
@@ -534,15 +548,262 @@ pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
         .map(|sa| sa.ip())
 }
 
+/// Debounce delay after a Win32 network interface notification before
+/// re-evaluating whether local IPv4 addresses changed.
+pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(2);
+
+/// Minimum interval between consecutive mDNS re-registrations to prevent
+/// rapid reload loops on flapping networks.
+pub const RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Reason why an mDNS re-registration was triggered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadReason {
+    NetworkChange,
+    SystemResume,
+}
+
+impl ReloadReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NetworkChange => "network change",
+            Self::SystemResume => "system resume from sleep",
+        }
+    }
+}
+
+/// Returns the sorted set of active non-loopback, non-unspecified local IPv4
+/// addresses on this machine.
+pub fn active_local_ipv4s() -> BTreeSet<Ipv4Addr> {
+    let mut addrs = BTreeSet::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if !v4.ip.is_unspecified() && !v4.ip.is_loopback() {
+                    addrs.insert(v4.ip);
+                }
+            }
+        }
+    }
+    addrs
+}
+
+/// Returns `true` when the active local IPv4 address set changed.
+pub fn ipv4_sets_differ(previous: &BTreeSet<Ipv4Addr>, current: &BTreeSet<Ipv4Addr>) -> bool {
+    previous != current
+}
+
+/// Outcome returned by [`ReloadGuard::evaluate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadDecision {
+    /// Proceed with unregistering and re-registering mDNS now.
+    ReloadNow,
+    /// Skip because the local IPv4 set did not change.
+    SkipUnchanged,
+    /// Defer until `retry_after` to enforce the minimum reload interval.
+    RateLimited { retry_after: Duration },
+}
+
+/// Pure decision helper that suppresses redundant network-change reloads and
+/// rate-limits consecutive reloads.
+#[derive(Debug)]
+pub struct ReloadGuard {
+    last_ipv4s: BTreeSet<Ipv4Addr>,
+    last_reload: Option<Instant>,
+    min_interval: Duration,
+}
+
+impl ReloadGuard {
+    pub fn new(initial_ipv4s: BTreeSet<Ipv4Addr>, min_interval: Duration) -> Self {
+        Self {
+            last_ipv4s: initial_ipv4s,
+            last_reload: None,
+            min_interval,
+        }
+    }
+
+    pub fn evaluate(
+        &mut self,
+        reason: ReloadReason,
+        current_ipv4s: BTreeSet<Ipv4Addr>,
+        now: Instant,
+    ) -> ReloadDecision {
+        if reason == ReloadReason::NetworkChange
+            && !ipv4_sets_differ(&self.last_ipv4s, &current_ipv4s)
+        {
+            return ReloadDecision::SkipUnchanged;
+        }
+        if let Some(last) = self.last_reload {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < self.min_interval {
+                return ReloadDecision::RateLimited {
+                    retry_after: self.min_interval - elapsed,
+                };
+            }
+        }
+        self.last_ipv4s = current_ipv4s;
+        self.last_reload = Some(now);
+        ReloadDecision::ReloadNow
+    }
+}
+
+struct MdnsRuntime {
+    daemon: Option<ServiceDaemon>,
+    own_fullname: Option<String>,
+    config: Option<MdnsConfig>,
+    stopped: bool,
+}
+
+enum MonitorSignal {
+    Event(ReloadReason),
+    Shutdown,
+}
+
+fn shutdown_daemon(daemon: ServiceDaemon, own_fullname: Option<&str>) {
+    if let Some(fullname) = own_fullname {
+        match daemon.unregister(fullname) {
+            Ok(receiver) => {
+                let _ = receiver.recv_timeout(Duration::from_millis(500));
+            }
+            Err(e) => {
+                tracing::debug!("failed to unregister mDNS service {fullname}: {e}");
+            }
+        }
+    }
+    match daemon.shutdown() {
+        Ok(receiver) => {
+            let _ = receiver.recv_timeout(Duration::from_millis(500));
+        }
+        Err(e) => {
+            tracing::debug!("failed to shut down mDNS daemon cleanly: {e}");
+        }
+    }
+}
+
+fn register_service_and_browse(
+    mdns: &ServiceDaemon,
+    config: &MdnsConfig,
+    peer_tx: Sender<PeerEvent>,
+) -> Result<String> {
+    let instance_name = encode_instance_name(&config.endpoint_id);
+    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
+        .unwrap_or_default()
+        .to_string();
+    let properties = build_txt_properties(config);
+    let host_name = format!("{}.local.", sanitize_dns_label(&config.hostname));
+
+    let service_info = ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance_name,
+        &host_name,
+        "",
+        config.port,
+        Some(properties),
+    )?
+    .enable_addr_auto();
+
+    let own_fullname = service_info.get_fullname().to_string();
+    mdns.register(service_info)?;
+
+    tracing::info!(
+        "mDNS advertising instance={} (id={own_endpoint_id}, host={host_name}, name={:?}) on {SERVICE_TYPE}",
+        instance_name,
+        config.endpoint_info.name.as_deref().unwrap_or("")
+    );
+
+    spawn_browser_thread(mdns, own_endpoint_id, Some(own_fullname.clone()), peer_tx)?;
+    Ok(own_fullname)
+}
+
+fn reload_mdns(
+    runtime: &Arc<Mutex<MdnsRuntime>>,
+    reason: ReloadReason,
+    peer_tx: &Sender<PeerEvent>,
+) {
+    let (config, old_daemon, old_fullname) = {
+        let Ok(mut rt) = runtime.lock() else {
+            return;
+        };
+        if rt.stopped {
+            return;
+        }
+        let Some(config) = rt.config.clone() else {
+            return;
+        };
+        (config, rt.daemon.take(), rt.own_fullname.take())
+    };
+
+    tracing::info!(
+        "reloading mDNS advertisement and browse ({})",
+        reason.label()
+    );
+    if let Some(daemon) = old_daemon {
+        shutdown_daemon(daemon, old_fullname.as_deref());
+    }
+    if peer_tx.blocking_send(PeerEvent::Cleared).is_err() {
+        tracing::warn!("peer channel closed during mDNS reload");
+        return;
+    }
+
+    let new_daemon = match ServiceDaemon::new() {
+        Ok(daemon) => daemon,
+        Err(e) => {
+            tracing::warn!(
+                "failed to restart mDNS daemon after {}: {e}",
+                reason.label()
+            );
+            return;
+        }
+    };
+    let new_fullname = match register_service_and_browse(&new_daemon, &config, peer_tx.clone()) {
+        Ok(fullname) => fullname,
+        Err(e) => {
+            tracing::warn!(
+                "failed to re-register mDNS service after {}: {e}",
+                reason.label()
+            );
+            shutdown_daemon(new_daemon, None);
+            return;
+        }
+    };
+
+    let mut late_shutdown = None;
+    if let Ok(mut rt) = runtime.lock() {
+        if rt.stopped {
+            late_shutdown = Some((new_daemon, new_fullname));
+        } else {
+            rt.daemon = Some(new_daemon);
+            rt.own_fullname = Some(new_fullname);
+        }
+    } else {
+        late_shutdown = Some((new_daemon, new_fullname));
+    }
+    if let Some((daemon, fullname)) = late_shutdown {
+        shutdown_daemon(daemon, Some(&fullname));
+    }
+}
+
 /// Active mDNS advertisement and/or browse session.
 ///
 /// Explicitly unregisters any advertised service and waits briefly for the
 /// daemon shutdown acknowledgement so peers drop stale ephemeral TCP ports
 /// promptly and `mdns-sd` does not log closed-channel shutdown errors.
+///
+/// When created by [`start_mdns`] on Windows, also runs an event-driven
+/// network-change and sleep/wake monitor that re-registers the local service
+/// automatically. Browse-only handles from [`browse_peers`] never start the
+/// monitor.
 pub struct MdnsHandle {
-    daemon: ServiceDaemon,
-    own_fullname: Option<String>,
-    stopped: bool,
+    runtime: Arc<Mutex<MdnsRuntime>>,
+    monitor_tx: Option<std::sync::mpsc::Sender<MonitorSignal>>,
+    #[cfg(windows)]
+    monitor_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(windows)]
+    monitor_hwnd: Option<Arc<std::sync::atomic::AtomicIsize>>,
+    monitor_threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl MdnsHandle {
@@ -551,27 +812,42 @@ impl MdnsHandle {
     }
 
     fn shutdown_inner(&mut self) {
-        if self.stopped {
-            return;
+        let (daemon, own_fullname) = {
+            let Ok(mut rt) = self.runtime.lock() else {
+                return;
+            };
+            if rt.stopped {
+                return;
+            }
+            rt.stopped = true;
+            (rt.daemon.take(), rt.own_fullname.take())
+        };
+
+        if let Some(tx) = self.monitor_tx.take() {
+            let _ = tx.send(MonitorSignal::Shutdown);
         }
-        self.stopped = true;
-        if let Some(own_fullname) = self.own_fullname.as_deref() {
-            match self.daemon.unregister(own_fullname) {
-                Ok(receiver) => {
-                    let _ = receiver.recv_timeout(Duration::from_millis(500));
-                }
-                Err(e) => {
-                    tracing::debug!("failed to unregister mDNS service {own_fullname}: {e}");
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+            const WM_APP_SHUTDOWN: u32 = WM_APP + 30;
+            if let Some(stop) = self.monitor_stop.take() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            if let Some(hwnd_slot) = self.monitor_hwnd.take() {
+                let raw = hwnd_slot.swap(0, Ordering::SeqCst);
+                if raw != 0 {
+                    unsafe {
+                        PostMessageW(raw as _, WM_APP_SHUTDOWN, 0, 0);
+                    }
                 }
             }
         }
-        match self.daemon.shutdown() {
-            Ok(receiver) => {
-                let _ = receiver.recv_timeout(Duration::from_millis(500));
-            }
-            Err(e) => {
-                tracing::debug!("failed to shut down mDNS daemon cleanly: {e}");
-            }
+        for handle in self.monitor_threads.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some(daemon) = daemon {
+            shutdown_daemon(daemon, own_fullname.as_deref());
         }
     }
 }
@@ -654,8 +930,9 @@ fn spawn_browser_thread(
     Ok(())
 }
 
-/// Starts browse-only Quick Share discovery without advertising a local service.
-/// Used by short-lived CLI commands (`--send`, `--send-text`, `--pair-with`).
+/// Starts browse-only Quick Share discovery without advertising a local service
+/// or spawning the background network/power monitor. Used by short-lived CLI
+/// commands (`--send`, `--send-text`, `--pair-with`).
 pub fn browse_peers(own_endpoint_id: [u8; 4], peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
     let mdns = ServiceDaemon::new()?;
     let own_id = std::str::from_utf8(&own_endpoint_id)
@@ -663,51 +940,303 @@ pub fn browse_peers(own_endpoint_id: [u8; 4], peer_tx: Sender<PeerEvent>) -> Res
         .to_string();
     spawn_browser_thread(&mdns, own_id, None, peer_tx)?;
     Ok(MdnsHandle {
-        daemon: mdns,
-        own_fullname: None,
-        stopped: false,
+        runtime: Arc::new(Mutex::new(MdnsRuntime {
+            daemon: Some(mdns),
+            own_fullname: None,
+            config: None,
+            stopped: false,
+        })),
+        monitor_tx: None,
+        #[cfg(windows)]
+        monitor_stop: None,
+        #[cfg(windows)]
+        monitor_hwnd: None,
+        monitor_threads: Vec::new(),
+    })
+}
+
+#[cfg(windows)]
+fn spawn_reload_worker(
+    runtime: Arc<Mutex<MdnsRuntime>>,
+    peer_tx: Sender<PeerEvent>,
+    rx: std::sync::mpsc::Receiver<MonitorSignal>,
+    initial_ipv4s: BTreeSet<Ipv4Addr>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut guard = ReloadGuard::new(initial_ipv4s, RELOAD_MIN_INTERVAL);
+        let mut pending: Option<(ReloadReason, Instant)> = None;
+
+        loop {
+            let signal = match pending {
+                None => match rx.recv() {
+                    Ok(sig) => Some(sig),
+                    Err(_) => break,
+                },
+                Some((_, due_at)) => {
+                    let wait = due_at.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(wait) {
+                        Ok(sig) => Some(sig),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            };
+
+            match signal {
+                Some(MonitorSignal::Shutdown) => break,
+                Some(MonitorSignal::Event(reason)) => {
+                    let now = Instant::now();
+                    let next_due = match reason {
+                        ReloadReason::SystemResume => now,
+                        ReloadReason::NetworkChange => now + NETWORK_DEBOUNCE,
+                    };
+                    // Promote pending reason to SystemResume if either event is resume.
+                    let merged_reason = match pending {
+                        Some((ReloadReason::SystemResume, _)) | None
+                            if reason == ReloadReason::SystemResume =>
+                        {
+                            ReloadReason::SystemResume
+                        }
+                        Some((ReloadReason::SystemResume, _)) => ReloadReason::SystemResume,
+                        _ => reason,
+                    };
+                    pending = Some((merged_reason, next_due));
+                }
+                None => {
+                    let Some((reason, _)) = pending.take() else {
+                        continue;
+                    };
+                    let current_ipv4s = active_local_ipv4s();
+                    match guard.evaluate(reason, current_ipv4s, Instant::now()) {
+                        ReloadDecision::ReloadNow => {
+                            reload_mdns(&runtime, reason, &peer_tx);
+                        }
+                        ReloadDecision::SkipUnchanged => {
+                            tracing::debug!(
+                                "skipping mDNS reload (active local IPv4 set unchanged)"
+                            );
+                        }
+                        ReloadDecision::RateLimited { retry_after } => {
+                            tracing::debug!(
+                                "deferring mDNS reload by {}ms (rate limit)",
+                                retry_after.as_millis()
+                            );
+                            pending = Some((reason, Instant::now() + retry_after));
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(windows)]
+fn run_win32_network_power_monitor(
+    signal_tx: std::sync::mpsc::Sender<MonitorSignal>,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            CancelMibChangeNotify2, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW,
+            MIB_NOTIFICATION_TYPE,
+        };
+        use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+            TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, MSG,
+            PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_APP, WM_CREATE, WM_DESTROY,
+            WM_NCDESTROY, WM_POWERBROADCAST, WNDCLASSW,
+        };
+
+        const WM_APP_SHUTDOWN: u32 = WM_APP + 30;
+
+        unsafe extern "system" fn ip_interface_change_cb(
+            callercontext: *const core::ffi::c_void,
+            _row: *const MIB_IPINTERFACE_ROW,
+            _notificationtype: MIB_NOTIFICATION_TYPE,
+        ) {
+            if callercontext.is_null() {
+                return;
+            }
+            let tx = &*(callercontext as *const std::sync::mpsc::Sender<MonitorSignal>);
+            let _ = tx.send(MonitorSignal::Event(ReloadReason::NetworkChange));
+        }
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_CREATE => {
+                    let cs = &*(lparam as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                    0
+                }
+                WM_POWERBROADCAST => {
+                    let event = wparam as u32;
+                    if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                            as *const std::sync::mpsc::Sender<MonitorSignal>;
+                        if !ptr.is_null() {
+                            let _ = (*ptr).send(MonitorSignal::Event(ReloadReason::SystemResume));
+                        }
+                    }
+                    1
+                }
+                WM_APP_SHUTDOWN => {
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                WM_NCDESTROY => {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                        as *mut std::sync::mpsc::Sender<MonitorSignal>;
+                    if !ptr.is_null() {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        drop(Box::from_raw(ptr));
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        if stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let wnd_tx = Box::into_raw(Box::new(signal_tx.clone()));
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let class_name: Vec<u16> = std::ffi::OsStr::new("QuickDropNetPowerMonitor")
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            hinstance,
+            wnd_tx as _,
+        );
+        if hwnd.is_null() {
+            tracing::warn!("failed to create network/power monitor message window");
+            drop(Box::from_raw(wnd_tx));
+            return;
+        }
+        hwnd_slot.store(hwnd as isize, Ordering::SeqCst);
+
+        let cb_ctx = Box::into_raw(Box::new(signal_tx));
+        let mut notify_handle: HANDLE = std::ptr::null_mut();
+        let status = NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(ip_interface_change_cb),
+            cb_ctx as *const _,
+            false,
+            &mut notify_handle,
+        );
+        let registered = status == 0 && !notify_handle.is_null();
+        if !registered {
+            tracing::warn!("NotifyIpInterfaceChange failed (status={status}); power wake monitor remains active");
+            drop(Box::from_raw(cb_ctx));
+        }
+
+        if stop_flag.load(Ordering::SeqCst) {
+            DestroyWindow(hwnd);
+        } else {
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        hwnd_slot.store(0, Ordering::SeqCst);
+
+        if registered {
+            // Wait for any in-flight callbacks before freeing `cb_ctx`.
+            let _ = CancelMibChangeNotify2(notify_handle);
+            drop(Box::from_raw(cb_ctx));
+        }
     })
 }
 
 /// Starts advertising and browsing for Quick Share peers.
 ///
 /// The returned [`MdnsHandle`] must be kept alive for as long as discovery
-/// should run.
+/// should run. On Windows, a lightweight event-driven network-change and
+/// sleep/wake monitor automatically re-registers the local service when the
+/// active IPv4 address set changes or the system resumes from sleep.
 pub fn start_mdns(config: &MdnsConfig, peer_tx: Sender<PeerEvent>) -> Result<MdnsHandle> {
     let mdns = ServiceDaemon::new()?;
+    let own_fullname = register_service_and_browse(&mdns, config, peer_tx.clone())?;
+    let runtime = Arc::new(Mutex::new(MdnsRuntime {
+        daemon: Some(mdns),
+        own_fullname: Some(own_fullname),
+        config: Some(config.clone()),
+        stopped: false,
+    }));
 
-    let instance_name = encode_instance_name(&config.endpoint_id);
-    let own_endpoint_id = std::str::from_utf8(&config.endpoint_id)
-        .unwrap_or_default()
-        .to_string();
-    let properties = build_txt_properties(config);
-    let host_name = format!("{}.local.", sanitize_dns_label(&config.hostname));
-
-    let service_info = ServiceInfo::new(
-        SERVICE_TYPE,
-        &instance_name,
-        &host_name,
-        "",
-        config.port,
-        Some(properties),
-    )?
-    .enable_addr_auto();
-
-    let own_fullname = service_info.get_fullname().to_string();
-    mdns.register(service_info)?;
-
-    tracing::info!(
-        "mDNS advertising instance={} (id={own_endpoint_id}, host={host_name}, name={:?}) on {SERVICE_TYPE}",
-        instance_name,
-        config.endpoint_info.name.as_deref().unwrap_or("")
-    );
-
-    spawn_browser_thread(&mdns, own_endpoint_id, Some(own_fullname.clone()), peer_tx)?;
+    #[cfg(windows)]
+    let (monitor_tx, monitor_stop, monitor_hwnd, monitor_threads) = {
+        let initial_ipv4s = active_local_ipv4s();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let reload_thread = spawn_reload_worker(runtime.clone(), peer_tx, rx, initial_ipv4s);
+        let monitor_thread =
+            run_win32_network_power_monitor(tx.clone(), stop_flag.clone(), hwnd_slot.clone());
+        (
+            Some(tx),
+            Some(stop_flag),
+            Some(hwnd_slot),
+            vec![monitor_thread, reload_thread],
+        )
+    };
+    #[cfg(not(windows))]
+    let (monitor_tx, monitor_threads) = {
+        let _ = peer_tx;
+        (None, Vec::new())
+    };
 
     Ok(MdnsHandle {
-        daemon: mdns,
-        own_fullname: Some(own_fullname),
-        stopped: false,
+        runtime,
+        monitor_tx,
+        #[cfg(windows)]
+        monitor_stop,
+        #[cfg(windows)]
+        monitor_hwnd,
+        monitor_threads,
     })
 }
 
@@ -967,5 +1496,124 @@ mod tests {
         assert_eq!(decoded.name.as_deref(), Some("DESKTOP-TEST"));
         assert_eq!(decoded.device_type, DeviceType::Computer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv4_sets_differ_detects_added_removed_and_unchanged() {
+        let a: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
+        let same: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
+        let added: BTreeSet<Ipv4Addr> =
+            [Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(100, 64, 0, 1)]
+                .into_iter()
+                .collect();
+        let replaced: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(10, 0, 0, 5)].into_iter().collect();
+
+        assert!(!ipv4_sets_differ(&a, &same));
+        assert!(ipv4_sets_differ(&a, &added));
+        assert!(ipv4_sets_differ(&a, &replaced));
+    }
+
+    #[test]
+    fn reload_guard_skips_unchanged_ipv4_and_rate_limits() {
+        let ip1: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
+        let ip2: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(10, 0, 0, 5)].into_iter().collect();
+        let ip3: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 43, 2)].into_iter().collect();
+        let t0 = Instant::now();
+
+        let mut guard = ReloadGuard::new(ip1.clone(), Duration::from_secs(3));
+
+        // Same IPv4 set -> skipped without setting last_reload.
+        assert_eq!(
+            guard.evaluate(ReloadReason::NetworkChange, ip1.clone(), t0),
+            ReloadDecision::SkipUnchanged
+        );
+
+        // Changed IPv4 set -> reloads immediately.
+        assert_eq!(
+            guard.evaluate(ReloadReason::NetworkChange, ip2.clone(), t0),
+            ReloadDecision::ReloadNow
+        );
+
+        // Change 1s later -> rate-limited with 2s remaining.
+        assert_eq!(
+            guard.evaluate(
+                ReloadReason::NetworkChange,
+                ip3.clone(),
+                t0 + Duration::from_secs(1)
+            ),
+            ReloadDecision::RateLimited {
+                retry_after: Duration::from_secs(2)
+            }
+        );
+
+        // Same change once interval elapses -> reloads now.
+        assert_eq!(
+            guard.evaluate(
+                ReloadReason::NetworkChange,
+                ip3.clone(),
+                t0 + Duration::from_secs(3)
+            ),
+            ReloadDecision::ReloadNow
+        );
+    }
+
+    #[test]
+    fn reload_guard_allows_system_resume_even_with_same_ipv4() {
+        let ip1: BTreeSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 10)].into_iter().collect();
+        let t0 = Instant::now();
+        let mut guard = ReloadGuard::new(ip1.clone(), Duration::from_secs(3));
+
+        assert_eq!(
+            guard.evaluate(ReloadReason::SystemResume, ip1.clone(), t0),
+            ReloadDecision::ReloadNow
+        );
+        // Immediate second resume still respects rate limiting.
+        assert!(matches!(
+            guard.evaluate(
+                ReloadReason::SystemResume,
+                ip1.clone(),
+                t0 + Duration::from_millis(500)
+            ),
+            ReloadDecision::RateLimited { .. }
+        ));
+        assert_eq!(
+            guard.evaluate(ReloadReason::SystemResume, ip1, t0 + Duration::from_secs(3)),
+            ReloadDecision::ReloadNow
+        );
+    }
+
+    #[test]
+    fn peer_registry_clear_peers_wipes_stale_entries_and_addr_caches() {
+        let mut registry = PeerRegistry::new();
+        let old_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12)), 45399);
+        let new_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 12)), 45399);
+        let make_peer = |addr: SocketAddr| PeerDevice {
+            endpoint_id: "J5nP".into(),
+            fullname: "p._FC9F5ED42C8A._tcp.local.".into(),
+            addr,
+            addrs: vec![addr],
+            info: RemoteDeviceInfo::new(
+                Some("Shravan".into()),
+                Some(DeviceType::Phone),
+                Some("J5nP".into()),
+                true,
+                Some("5aef59a48dff".into()),
+                true,
+                true,
+            ),
+        };
+        registry.upsert(make_peer(old_v4));
+        registry.record_observed_addr(
+            "5aef59a48dff",
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 50000, 0, 20)),
+        );
+        registry.promote_working_addr("5aef59a48dff", old_v4);
+
+        registry.clear_peers();
+        assert!(registry.is_empty());
+
+        // After clearing, a fresh peer on the new network does not inherit stale addresses.
+        registry.upsert(make_peer(new_v4));
+        assert_eq!(registry.get("J5nP").unwrap().all_addrs(), vec![new_v4]);
     }
 }
