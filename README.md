@@ -4,7 +4,27 @@
   <img src="assets/quickdrop.png" width="88" height="88" alt="QuickDrop for Windows icon" />
 </p>
 
-An unofficial community Windows client inspired by [QuickDrop](https://github.com/leonboe1/QuickDrop) and [NearDrop](https://github.com/grishka/NearDrop) — **not affiliated with Leon Böttger, Grishka, or Google** — for sending files, text, links, and Wi-Fi passwords over local Wi-Fi with mirrored Android notifications and two-way clipboard sync. Please file Windows issues [here](https://github.com/Unknown-Geek/QuickDrop-Win/issues), not on Leon's repo.
+An unofficial community Windows client inspired by [QuickDrop](https://github.com/leonboe1/QuickDrop) and [NearDrop](https://github.com/grishka/NearDrop) — **not affiliated with Leon Böttger, Grishka, or Google** — bringing **Quick Share–compatible file sharing**, **mirrored Android notifications**, and **two-way clipboard sync** to Windows 10/11 in a tiny native **Rust** binary (no Electron). Please file Windows issues [here](https://github.com/Unknown-Geek/QuickDrop-Win/issues), not on Leon's repo.
+
+<!-- Demo GIF placeholder: drop a 15-20s recording of a mirrored notification + two-way clipboard sync at assets/demo.gif and uncomment below.
+<p align="center">
+  <img src="assets/demo.gif" width="760" alt="QuickDrop for Windows demo: mirrored Android notification and two-way clipboard sync" />
+</p>
+-->
+
+## QuickDrop for Windows vs. Google Quick Share for Windows
+
+| Feature | QuickDrop for Windows | Google Quick Share for Windows |
+| --- | :---: | :---: |
+| File, text & link transfers over Wi-Fi | ✅ | ✅ |
+| Two-way clipboard sync *(with QuickDrop app)* | ✅ | ❌ |
+| Mirrored Android notifications *(with QuickDrop app)* | ✅ | ❌ |
+| Works with macOS / iOS / Android QuickDrop | ✅ | ❌ *(Android ↔ Windows only)* |
+| Explorer cascading right-click send (single & multi-file) | ✅ *(up to 100 files)* | ✅ |
+| Native Rust (~5 MB binary, no Electron) | ✅ | ❌ |
+| Portable `.exe` (no installer or admin required) | ✅ | ❌ |
+| Open source | ✅ (`GPL-3.0`) | ❌ |
+| Bluetooth LE / Wi-Fi Direct discovery (no shared router) | ❌ *(LAN mDNS only)* | ✅ |
 
 ## Downloads
 
@@ -21,9 +41,10 @@ An unofficial community Windows client inspired by [QuickDrop](https://github.co
 
 ## Everyday Use
 
-- **Send from File Explorer:** Right-click a file (**Show more options → Send with QuickDrop** on Windows 11) or use **Send to → QuickDrop** to send one or more files at once. Both installer and portable builds register this per-user automatically (unless unchecked in Setup).
+- **Send from File Explorer:** While QuickDrop is running, select one or more files (up to 100), right-click (**Show more options → Send with QuickDrop** on Windows 11), and hover to pick your target device directly. All selected files batch into a single transfer; quitting QuickDrop removes the menu entry automatically.
 - **Trusted Devices:** Right-click the tray icon → **Trusted Devices** to view each paired device's active grants or click **Forget Device** to remove it with a confirmation prompt.
 - **Check for Updates:** Right-click the tray icon → **Check for Updates...** to check GitHub Releases manually. QuickDrop never checks automatically and never downloads or runs installers on its own.
+- **Hotspots & discovery tip:** Windows defaults new hotspots to **Public**, which blocks mDNS discovery — switch the Wi-Fi profile to **Private**. Because standard LAN mDNS doesn't always cross a phone's own hotspot AP, use a shared router or turn on **Windows Mobile Hotspot** instead.
 
 Technical details, CLI flags, `settings.json`, SHA-256 verification, and build instructions are in **[TECHNICAL.md](TECHNICAL.md)**. See **[CODE_SIGNING.md](CODE_SIGNING.md)** for our code signing policy (SignPath Foundation application pending) and privacy policy.
 
