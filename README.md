@@ -12,20 +12,6 @@ An unofficial community Windows client inspired by [QuickDrop](https://github.co
 </p>
 -->
 
-## QuickDrop for Windows vs. Google Quick Share for Windows
-
-| Feature | QuickDrop for Windows | Google Quick Share for Windows |
-| --- | :---: | :---: |
-| File, text & link transfers over Wi-Fi | ✅ | ✅ |
-| Two-way clipboard sync *(with QuickDrop app)* | ✅ | ❌ |
-| Mirrored Android notifications *(with QuickDrop app)* | ✅ | ❌ |
-| Works with macOS / iOS / Android QuickDrop | ✅ *(files, clipboard & notifications)* | ⚠️ *(files/links only; no sync pairing)* |
-| Explorer cascading right-click send (single & multi-file) | ✅ *(up to 100 files)* | ✅ |
-| Native Rust (~5 MB binary, no Electron) | ✅ | ❌ |
-| Portable `.exe` (no installer or admin required) | ✅ | ❌ |
-| Open source | ✅ (`GPL-3.0`) | ❌ |
-| Bluetooth LE / Wi-Fi Direct discovery (no shared router) | ❌ *(LAN mDNS only)* | ✅ |
-
 ## Downloads
 
 - **QuickDrop for Windows:** [Download from GitHub Releases](https://github.com/Unknown-Geek/QuickDrop-Win/releases) (`QuickDrop-Setup.exe` installer or `quickdrop-win-portable.exe`)
