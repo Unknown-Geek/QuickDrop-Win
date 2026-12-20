@@ -560,7 +560,8 @@ async fn run_send_cli(
 ) -> Result<()> {
     // Explorer-initiated sends have no console, so confirm the outcome with
     // a toast instead of stdout text.
-    let from_explorer = matches!(request, SendRequest::File(_)) && target_filter.is_none();
+    let from_explorer = matches!(request, SendRequest::File(_))
+        && (target_filter.is_none() || !std::io::IsTerminal::is_terminal(&std::io::stdout()));
     let file_count = match &request {
         SendRequest::File(paths) => paths.len(),
         SendRequest::Text(_) => 0,

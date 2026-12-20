@@ -54,9 +54,13 @@ Name: "{userappdata}\Microsoft\Windows\SendTo\QuickDrop"; Filename: "{app}\quick
 [Registry]
 Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: string; ValueName: "DisableExplorerSend"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: not explorersend
 Root: HKCU; Subkey: "Software\QuickDrop"; ValueType: none; ValueName: "DisableExplorerSend"; Flags: deletevalue uninsdeletekeyifempty; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: ""; ValueData: "Send with QuickDrop"; Flags: uninsdeletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: none; ValueName: ""; Flags: deletevalue uninsdeletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Send with QuickDrop"; Flags: uninsdeletevalue; Tasks: explorersend
 Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\quickdrop-win.exe"; Flags: uninsdeletevalue; Tasks: explorersend
-Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quickdrop-win.exe"" --send ""%1"""; Flags: uninsdeletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Flags: uninsdeletevalue; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\command"; ValueType: none; Flags: deletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\shell\00_scan"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Choose Device (Scan)..."; Flags: uninsdeletekey; Tasks: explorersend
+Root: HKCU; Subkey: "Software\Classes\*\shell\QuickDropSend\shell\00_scan\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quickdrop-win.exe"" --send ""%1"""; Flags: uninsdeletekey; Tasks: explorersend
 
 [Run]
 Filename: "{app}\quickdrop-win.exe"; Description: "{cm:LaunchProgram,QuickDrop}"; Flags: nowait postinstall skipifsilent
@@ -72,7 +76,7 @@ begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('explorersend') then
   begin
     HasContextMenu :=
-      RegQueryStringValue(HKCU, 'Software\Classes\*\shell\QuickDropSend\command', '', CmdVal) and
+      RegQueryStringValue(HKCU, 'Software\Classes\*\shell\QuickDropSend\shell\00_scan\command', '', CmdVal) and
       (Trim(CmdVal) <> '');
     SendToPath := ExpandConstant('{userappdata}\Microsoft\Windows\SendTo\QuickDrop.lnk');
     HasSendTo := FileExists(SendToPath);

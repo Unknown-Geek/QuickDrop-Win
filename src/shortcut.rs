@@ -1,6 +1,6 @@
 //! Per-user Windows Start Menu shortcut, explicit AppUserModelID setup (so
 //! toast notifications appear under **QuickDrop** instead of "Windows
-//! PowerShell"), and Explorer "Send with QuickDrop" integration.
+//! PowerShell"), and cascading Explorer "Send with QuickDrop" integration.
 
 use std::path::{Path, PathBuf};
 
@@ -11,11 +11,14 @@ pub const APP_USER_MODEL_ID: &str = "QuickDrop.Windows";
 /// Per-user Explorer file context menu registry key (`HKCU`).
 pub const EXPLORER_SHELL_KEY: &str = r"Software\Classes\*\shell\QuickDropSend";
 
-/// Per-user Explorer file context menu command subkey (`HKCU`).
-pub const EXPLORER_SHELL_COMMAND_KEY: &str = r"Software\Classes\*\shell\QuickDropSend\command";
+/// Nested `shell` subkey holding the cascading peer menu entries.
+pub const EXPLORER_SHELL_SUBKEYS_ROOT: &str = r"Software\Classes\*\shell\QuickDropSend\shell";
 
 /// Display label used for the Explorer context menu item and SendTo shortcut.
 pub const EXPLORER_SEND_LABEL: &str = "Send with QuickDrop";
+
+/// Fallback submenu item shown when QuickDrop is closed or no peers are online.
+pub const EXPLORER_SCAN_LABEL: &str = "Choose Device (Scan)...";
 
 /// Per-user installer preference key set when the user unchecks Explorer
 /// integration during Setup so startup does not override their choice.
@@ -24,9 +27,40 @@ pub const APP_PREFS_KEY: &str = r"Software\QuickDrop";
 /// Value name under [`APP_PREFS_KEY`] set to `"1"` when opted out in Setup.
 pub const DISABLE_EXPLORER_SEND_VALUE: &str = "DisableExplorerSend";
 
-/// Formats the Explorer shell command string invoking `--send` for a file.
+/// Cap on dynamic peer entries written under `QuickDropSend\shell`.
+const MAX_EXPLORER_PEERS: usize = 25;
+
+/// Restricts an endpoint ID to ASCII alphanumeric characters before embedding
+/// it in registry subkey names or command strings.
+pub fn sanitize_endpoint_id(endpoint_id: &str) -> String {
+    endpoint_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Formats the fallback Explorer shell command string invoking `--send`.
 pub fn explorer_send_command(exe_path: &Path) -> String {
     format!("\"{}\" --send \"%1\"", exe_path.display())
+}
+
+/// Formats the Explorer shell command targeting a specific peer endpoint ID.
+pub fn explorer_send_peer_command(exe_path: &Path, endpoint_id: &str) -> String {
+    let safe_id = sanitize_endpoint_id(endpoint_id);
+    if safe_id.is_empty() {
+        explorer_send_command(exe_path)
+    } else {
+        format!(
+            "\"{}\" --send \"%1\" --to \"{safe_id}\"",
+            exe_path.display()
+        )
+    }
+}
+
+/// Formats the ordered registry subkey name for a cascading peer menu item.
+pub fn explorer_peer_subkey_name(index: usize, endpoint_id: &str) -> String {
+    let safe_id = sanitize_endpoint_id(endpoint_id);
+    format!("{index:02}_{safe_id}")
 }
 
 /// Returns `%APPDATA%\Microsoft\Windows\SendTo\QuickDrop.lnk` when available.
@@ -216,16 +250,12 @@ fn is_explorer_send_disabled_by_installer() -> bool {
     String::from_utf16_lossy(&buf[..end]).trim() == "1"
 }
 
-/// Ensures the per-user Explorer "Send with QuickDrop" context menu entry and
-/// `SendTo\QuickDrop.lnk` shortcut point to the running executable, unless the
-/// user unchecked Explorer integration during Setup.
+/// Ensures the per-user Explorer "Send with QuickDrop" cascading menu and
+/// `SendTo\QuickDrop.lnk` shortcut are registered (with the fallback scan item
+/// until live peers are discovered), unless opted out in Setup.
 #[cfg(windows)]
 pub fn ensure_explorer_send() -> anyhow::Result<()> {
-    if is_explorer_send_disabled_by_installer() {
-        tracing::debug!("Explorer \"Send with QuickDrop\" disabled by installer preference");
-        return Ok(());
-    }
-    register_explorer_send()
+    sync_explorer_send_peers_inner(&[], true)
 }
 
 #[cfg(not(windows))]
@@ -233,20 +263,36 @@ pub fn ensure_explorer_send() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Registers the per-user Explorer "Send with QuickDrop" context menu entry and
-/// `SendTo\QuickDrop.lnk` shortcut matching `installer/quickdrop.iss`.
+/// Rebuilds the cascading `Send with QuickDrop` submenu under
+/// `HKCU\Software\Classes\*\shell\QuickDropSend\shell` so hovering in Explorer
+/// lists the currently visible nearby devices directly.
+///
+/// When `peers` is empty (e.g. before discovery completes or on clean exit), a
+/// single `Choose Device (Scan)...` item invokes `--send "%1"`.
 #[cfg(windows)]
-fn register_explorer_send() -> anyhow::Result<()> {
+pub fn sync_explorer_send_peers(peers: &[(String, String)]) -> anyhow::Result<()> {
+    sync_explorer_send_peers_inner(peers, false)
+}
+
+#[cfg(windows)]
+fn sync_explorer_send_peers_inner(
+    peers: &[(String, String)],
+    force_update_sendto: bool,
+) -> anyhow::Result<()> {
     use anyhow::{anyhow, Context};
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+
+    if is_explorer_send_disabled_by_installer() {
+        tracing::debug!("Explorer \"Send with QuickDrop\" disabled by installer preference");
+        return Ok(());
+    }
 
     let exe_path = std::env::current_exe().context("failed to resolve current executable path")?;
     let exe_str = exe_path.to_string_lossy();
-    let command = explorer_send_command(&exe_path);
 
     let set_reg_sz = |subkey: &str, name: Option<&str>, value: &str| -> anyhow::Result<()> {
         let subkey_w = wide(subkey);
@@ -287,14 +333,90 @@ fn register_explorer_send() -> anyhow::Result<()> {
         Ok(())
     };
 
-    set_reg_sz(EXPLORER_SHELL_KEY, None, EXPLORER_SEND_LABEL)?;
-    set_reg_sz(EXPLORER_SHELL_KEY, Some("Icon"), &exe_str)?;
-    set_reg_sz(EXPLORER_SHELL_COMMAND_KEY, None, &command)?;
+    let delete_default_value = |subkey: &str| {
+        let subkey_w = wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            unsafe {
+                let _ = RegDeleteValueW(hkey, std::ptr::null());
+                RegCloseKey(hkey);
+            }
+        }
+    };
 
-    let sendto_path = sendto_shortcut_path()
-        .ok_or_else(|| anyhow!("failed to resolve %APPDATA% for SendTo shortcut"))?;
-    save_shortcut(&sendto_path, &exe_path, Some("--send"), EXPLORER_SEND_LABEL)?;
-    tracing::debug!("registered Explorer \"Send with QuickDrop\" context menu and SendTo shortcut");
+    // Parent cascading key: `MUIVerb` + empty `SubCommands` + no `(Default)`.
+    delete_default_value(EXPLORER_SHELL_KEY);
+    set_reg_sz(EXPLORER_SHELL_KEY, Some("MUIVerb"), EXPLORER_SEND_LABEL)?;
+    set_reg_sz(EXPLORER_SHELL_KEY, Some("Icon"), &exe_str)?;
+    set_reg_sz(EXPLORER_SHELL_KEY, Some("SubCommands"), "")?;
+
+    // Remove legacy flat `command` subkey if upgrading from a pre-cascading build.
+    let legacy_cmd_w = wide(&format!(r"{EXPLORER_SHELL_KEY}\command"));
+    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, legacy_cmd_w.as_ptr()) };
+
+    // Rebuild dynamic submenu items cleanly.
+    let shell_root_w = wide(EXPLORER_SHELL_SUBKEYS_ROOT);
+    let del_status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, shell_root_w.as_ptr()) };
+    if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+        return Err(anyhow!(
+            "failed to clear HKCU\\{EXPLORER_SHELL_SUBKEYS_ROOT} (Win32 error {del_status})"
+        ));
+    }
+
+    let mut written = 0usize;
+    for (endpoint_id, label) in peers.iter().take(MAX_EXPLORER_PEERS) {
+        let safe_id = sanitize_endpoint_id(endpoint_id);
+        if safe_id.is_empty() {
+            continue;
+        }
+        let item_key = format!(
+            r"{EXPLORER_SHELL_SUBKEYS_ROOT}\{}",
+            explorer_peer_subkey_name(written, &safe_id)
+        );
+        let cmd_key = format!(r"{item_key}\command");
+        set_reg_sz(&item_key, Some("MUIVerb"), label)?;
+        set_reg_sz(
+            &cmd_key,
+            None,
+            &explorer_send_peer_command(&exe_path, &safe_id),
+        )?;
+        written += 1;
+    }
+
+    if written == 0 {
+        let scan_key = format!(r"{EXPLORER_SHELL_SUBKEYS_ROOT}\00_scan");
+        let scan_cmd_key = format!(r"{scan_key}\command");
+        set_reg_sz(&scan_key, Some("MUIVerb"), EXPLORER_SCAN_LABEL)?;
+        set_reg_sz(&scan_cmd_key, None, &explorer_send_command(&exe_path))?;
+    }
+
+    if let Some(sendto_path) = sendto_shortcut_path() {
+        if force_update_sendto || !sendto_path.is_file() {
+            if let Err(e) =
+                save_shortcut(&sendto_path, &exe_path, Some("--send"), EXPLORER_SEND_LABEL)
+            {
+                tracing::debug!("failed to update SendTo shortcut: {e:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn sync_explorer_send_peers(_peers: &[(String, String)]) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -303,16 +425,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explorer_send_command_quotes_executable_and_placeholder() {
+    fn explorer_send_commands_quote_executable_and_sanitize_id() {
         let exe = Path::new(r"C:\Program Files\QuickDrop\quickdrop-win.exe");
         assert_eq!(
             explorer_send_command(exe),
             r#""C:\Program Files\QuickDrop\quickdrop-win.exe" --send "%1""#
         );
         assert_eq!(
-            EXPLORER_SHELL_COMMAND_KEY,
-            format!(r"{EXPLORER_SHELL_KEY}\command")
+            explorer_send_peer_command(exe, "J5nP"),
+            r#""C:\Program Files\QuickDrop\quickdrop-win.exe" --send "%1" --to "J5nP""#
         );
+        assert_eq!(
+            explorer_send_peer_command(exe, r#"ab"1&2"#),
+            r#""C:\Program Files\QuickDrop\quickdrop-win.exe" --send "%1" --to "ab12""#
+        );
+        assert_eq!(
+            explorer_send_peer_command(exe, ""),
+            explorer_send_command(exe)
+        );
+        assert_eq!(explorer_peer_subkey_name(3, "J5nP"), "03_J5nP");
     }
 
     #[test]
