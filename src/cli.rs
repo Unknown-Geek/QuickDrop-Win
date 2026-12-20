@@ -18,7 +18,7 @@ use crate::pairing::PairingMode;
 use crate::protocol::{self, ConsentDecision, ConsentPromptRequest};
 use crate::settings::Settings;
 use crate::trust::TrustStore;
-use crate::{notify, shortcut, storage, ui_win};
+use crate::{notify, shortcut, single_instance, storage, ui};
 
 /// Parsed command-line options for `quickdrop-win`.
 #[derive(Debug, PartialEq, Eq)]
@@ -223,12 +223,12 @@ pub fn run() -> Result<()> {
         ));
     }
 
-    let Some(_single_instance) = ui_win::acquire_single_instance() else {
+    let Some(_single_instance) = single_instance::acquire_single_instance() else {
         tracing::info!("QuickDrop for Windows is already running; exiting duplicate instance");
         if opts.no_tray || !cfg!(windows) {
             eprintln!("QuickDrop for Windows is already running.");
         } else {
-            ui_win::show_already_running_dialog();
+            single_instance::show_already_running_dialog();
         }
         return Ok(());
     };
@@ -368,7 +368,7 @@ async fn discover_peer_for_explorer_send(
     peers.sort_by(|a, b| a.info.display_name().cmp(b.info.display_name()));
     match select_explorer_peer(peers) {
         ExplorerPeerSelection::NoPeers => {
-            ui_win::show_message_dialog(
+            ui::show_message_dialog(
                 "QuickDrop",
                 "No QuickDrop devices found on your network.\n\nMake sure the other device is awake, has QuickDrop or Quick Share open, and is on the same Wi-Fi network, then try again.",
             );
@@ -387,7 +387,7 @@ async fn discover_peer_for_explorer_send(
                     )
                 })
                 .collect();
-            match ui_win::show_peer_picker_dialog("QuickDrop — Choose a device", &labels) {
+            match ui::show_peer_picker_dialog("QuickDrop — Choose a device", &labels) {
                 Some(index) if index < peers.len() => Ok(Some(peers[index].clone())),
                 _ => Ok(None),
             }

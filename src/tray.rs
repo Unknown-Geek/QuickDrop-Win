@@ -384,7 +384,7 @@ pub fn run_tray_loop(
                 let tx = cmd_tx.clone();
                 std::thread::spawn(move || {
                     let short_fp = &fingerprint[..fingerprint.len().min(6)];
-                    if crate::ui_win::confirm_forget_device_dialog(&device_name, short_fp) {
+                    if crate::ui::confirm_forget_device_dialog(&device_name, short_fp) {
                         let _ = tx.send(TrayCommand::ForgetDevice { fingerprint });
                     }
                 });
