@@ -30,3 +30,4 @@ pub mod tray;
 pub mod trust;
 pub mod ui_win;
 pub mod ukey2;
+pub mod updater;

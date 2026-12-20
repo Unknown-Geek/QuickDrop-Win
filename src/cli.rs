@@ -345,7 +345,8 @@ async fn discover_peer_for_explorer_send(
         match tokio::time::timeout(Duration::from_millis(250), peer_rx.recv()).await {
             Ok(Some(PeerEvent::Discovered { peer, .. })) => {
                 registry.upsert(peer);
-                let peers: Vec<PeerDevice> = registry.values().cloned().collect();
+                let peers: Vec<PeerDevice> =
+                    registry.visible_menu_peers().into_iter().cloned().collect();
                 if let Some(peer) = early_trusted_peer(&peers, is_trusted) {
                     mdns.shutdown();
                     return Ok(Some(peer));
@@ -363,7 +364,7 @@ async fn discover_peer_for_explorer_send(
     }
     mdns.shutdown();
 
-    let mut peers: Vec<PeerDevice> = registry.values().cloned().collect();
+    let mut peers: Vec<PeerDevice> = registry.visible_menu_peers().into_iter().cloned().collect();
     peers.sort_by(|a, b| a.info.display_name().cmp(b.info.display_name()));
     match select_explorer_peer(peers) {
         ExplorerPeerSelection::NoPeers => {
@@ -430,7 +431,7 @@ async fn discover_and_select_peer(
             }
             Ok(None) => break,
             Err(_) => {
-                if target_filter.is_none() && registry.len() == 1 {
+                if target_filter.is_none() && registry.visible_menu_peers().len() == 1 {
                     break;
                 }
             }
@@ -438,7 +439,11 @@ async fn discover_and_select_peer(
     }
     mdns.shutdown();
 
-    let mut peers: Vec<PeerDevice> = registry.values().cloned().collect();
+    let mut peers: Vec<PeerDevice> = if target_filter.is_some() {
+        registry.values().cloned().collect()
+    } else {
+        registry.visible_menu_peers().into_iter().cloned().collect()
+    };
     peers.sort_by(|a, b| a.info.display_name().cmp(b.info.display_name()));
     if peers.is_empty() {
         bail!("no Quick Share peers discovered on the LAN");
@@ -555,7 +560,8 @@ async fn run_send_cli(
 ) -> Result<()> {
     // Explorer-initiated sends have no console, so confirm the outcome with
     // a toast instead of stdout text.
-    let from_explorer = matches!(request, SendRequest::File(_)) && target_filter.is_none();
+    let from_explorer = matches!(request, SendRequest::File(_))
+        && (target_filter.is_none() || !std::io::IsTerminal::is_terminal(&std::io::stdout()));
     let file_count = match &request {
         SendRequest::File(paths) => paths.len(),
         SendRequest::Text(_) => 0,

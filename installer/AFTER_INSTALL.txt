@@ -7,7 +7,9 @@ How to pair your phone with QuickDrop for Windows
    mirroring and clipboard sync require the QuickDrop Android app.)
 
 2. When Windows Defender Firewall prompts on first launch, allow QuickDrop
-   on Private networks only (do not enable Public networks).
+   on Private networks only (do not enable Public networks). Unsigned releases
+   may trigger a "Windows protected your PC" SmartScreen notice - click
+   "More info" then "Run anyway" (SHA-256 checksums are on the release page).
 
 3. Make sure your Android phone and Windows PC are on the same Wi-Fi network.
 
@@ -20,8 +22,13 @@ How to pair your phone with QuickDrop for Windows
 Tip: You can also send a file or text from your phone first and click
 "Accept & Trust" after checking the 4-digit PIN.
 
-Privacy: If you connect to shared/public Wi-Fi, right-click the QuickDrop
-tray icon and uncheck "Allow Pairing Requests" to block incoming QR popups.
+Tray tips:
+- QuickDrop runs as a single instance in the system tray.
+- Open "Trusted Devices" to inspect each paired device's grants or click
+  "Forget Device" to remove it.
+- Click "Check for Updates..." to check GitHub Releases manually (no
+  automatic background checks or auto-downloads).
+- On shared/public Wi-Fi, uncheck "Allow Pairing Requests" to block QR popups.
 
 Explorer send: Right-click a file ("Show more options" on Windows 11) and
 choose "Send with QuickDrop", or use "Send to -> QuickDrop" for multiple

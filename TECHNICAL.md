@@ -16,7 +16,9 @@ Implementation details, CLI flags, configuration, verification, and build instru
 | QR pairing (`clipboard_sync` / `notification_sync`) | Working | Enabled by default with a DPI-aware Win32 GDI QR popup (one active session, 2-min timeout); closes on success, failure, cancel, or timeout |
 | Notification mirroring (Android → Windows) | Working | Native Windows toast via `QuickDrop.Windows` AppUserModelID + deduplication |
 | Two-way clipboard sync (Android ↔ Windows) | Working | Loop-protected echo prevention + per-target sequenced latest-value coalescing |
-| Windows system tray UI | Working | Background menu with native PIN consent & QR dialogs, peer send submenu, and settings toggles |
+| Windows system tray UI | Working | Single-instance guard (`Local\QuickDrop.Windows.SingleInstance`), native DPI-aware PIN consent & QR dialogs, deduplicated peer send submenu, **Trusted Devices** submenu with **Forget Device**, settings toggles, and manual **Check for Updates...** |
+| Explorer "Send with QuickDrop" | Working | Per-user `HKCU\Software\Classes\*\shell\QuickDropSend` and `SendTo\QuickDrop.lnk` (multi-file peer picker, auto-registered on startup unless opted out in Setup via `DisableExplorerSend`) |
+| Manual update checker (`src/updater.rs`) | Working | Win32 WinHTTP (`Win32_Networking_WinHttp`, 10 s timeout, no extra TLS crates) querying GitHub Releases `latest` with strict SemVer 2.0.0 comparison; opens the GitHub release page only on **Yes** |
 
 ---
 
@@ -123,7 +125,7 @@ The optimized binary (`lto = true`, `strip = true`, embedded icon and version in
 To build the per-user Inno Setup installer locally (requires Inno Setup 6):
 
 ```powershell
-iscc /DMyAppVersion=1.2.0 installer\quickdrop.iss
+iscc /DMyAppVersion=1.3.0 installer\quickdrop.iss
 ```
 
 Tagging `v*` triggers `.github/workflows/release.yml`, which builds and attaches `QuickDrop-Setup.exe`, `quickdrop-win-portable.exe`, and their `.sha256` files automatically (marking `v0.*` and `-*` tags as pre-releases).

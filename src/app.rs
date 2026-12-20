@@ -142,6 +142,46 @@ fn peer_menu_entries(registry: &mdns::PeerRegistry) -> Vec<(String, String)> {
     entries
 }
 
+fn explorer_peer_entries(registry: &mdns::PeerRegistry) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = registry
+        .visible_menu_peers()
+        .into_iter()
+        .map(|peer| {
+            let label = format!("{} ({})", peer.info.display_name(), peer.endpoint_id);
+            (peer.endpoint_id.clone(), label)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        a.1.to_ascii_lowercase()
+            .cmp(&b.1.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    entries
+}
+
+fn sync_explorer_menu_if_changed(
+    last_explorer_peers: &Arc<Mutex<Vec<(String, String)>>>,
+    next_peers: Vec<(String, String)>,
+) {
+    let changed = last_explorer_peers
+        .lock()
+        .map(|mut guard| {
+            if *guard == next_peers {
+                false
+            } else {
+                *guard = next_peers.clone();
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !changed {
+        return;
+    }
+    if let Err(e) = shortcut::sync_explorer_send_peers(&next_peers) {
+        tracing::debug!("failed to sync Explorer Send with QuickDrop submenu: {e:#}");
+    }
+}
+
 async fn accept_any(
     listener_v4: &TcpListener,
     listener_v6: Option<&TcpListener>,
@@ -369,6 +409,8 @@ pub async fn run_daemon(
     // Track discovered peers and prune offline entries on ServiceRemoved.
     let peers_writer = peers.clone();
     let tray_peers = tray.clone();
+    let explorer_peers_state: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let explorer_peers_writer = explorer_peers_state.clone();
     tokio::spawn(async move {
         let mut attempted_lookups: std::collections::HashSet<(String, String, Ipv4Addr)> =
             std::collections::HashSet::new();
@@ -421,10 +463,12 @@ pub async fn run_daemon(
                         }
                     }
                     let snapshot = peer_menu_entries(&guard);
+                    let explorer_snapshot = explorer_peer_entries(&guard);
                     drop(guard);
                     if let Some(tray) = tray_peers.as_ref() {
                         tray.update(|state| state.peers = snapshot);
                     }
+                    sync_explorer_menu_if_changed(&explorer_peers_writer, explorer_snapshot);
 
                     if let Some((id, fullname, ipv4)) = lookup_target {
                         let already_cached = cached_hostnames
@@ -436,6 +480,7 @@ pub async fn run_daemon(
                         {
                             let peers_lookup = peers_writer.clone();
                             let tray_lookup = tray_peers.clone();
+                            let explorer_lookup = explorer_peers_writer.clone();
                             let cache_lookup = cached_hostnames.clone();
                             tokio::spawn(async move {
                                 let resolved = tokio::task::spawn_blocking(move || {
@@ -456,10 +501,15 @@ pub async fn run_daemon(
                                         "resolved unnamed peer {id} ({ipv4}) -> {name:?}"
                                     );
                                     let snapshot = peer_menu_entries(&guard);
+                                    let explorer_snapshot = explorer_peer_entries(&guard);
                                     drop(guard);
                                     if let Some(tray) = tray_lookup.as_ref() {
                                         tray.update(|state| state.peers = snapshot);
                                     }
+                                    sync_explorer_menu_if_changed(
+                                        &explorer_lookup,
+                                        explorer_snapshot,
+                                    );
                                 }
                             });
                         }
@@ -484,10 +534,12 @@ pub async fn run_daemon(
                             removed.addr
                         );
                         let snapshot = peer_menu_entries(&guard);
+                        let explorer_snapshot = explorer_peer_entries(&guard);
                         drop(guard);
                         if let Some(tray) = tray_peers.as_ref() {
                             tray.update(|state| state.peers = snapshot);
                         }
+                        sync_explorer_menu_if_changed(&explorer_peers_writer, explorer_snapshot);
                     } else {
                         tracing::debug!("ignoring mDNS removal for untracked service {fullname}");
                     }
@@ -515,6 +567,7 @@ pub async fn run_daemon(
                         if let Some(tray) = tray_peers.as_ref() {
                             tray.update(|state| state.peers.clear());
                         }
+                        sync_explorer_menu_if_changed(&explorer_peers_writer, Vec::new());
                     }
                 }
             }
@@ -988,6 +1041,7 @@ pub async fn run_daemon(
         }
     }
 
+    sync_explorer_menu_if_changed(&explorer_peers_state, Vec::new());
     mdns.shutdown();
     if let Some(tray) = tray {
         tray.shutdown();
