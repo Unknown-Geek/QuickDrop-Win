@@ -550,7 +550,11 @@ pub fn select_preferred_address(addrs: &HashSet<IpAddr>) -> Option<IpAddr> {
 
 /// Debounce delay after a Win32 network interface notification before
 /// re-evaluating whether local IPv4 addresses changed.
-pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(2);
+pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// Maximum total wait from the first event in a network-change burst so
+/// staggered OS notifications cannot push the reload out indefinitely.
+pub const NETWORK_DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// Minimum interval between consecutive mDNS re-registrations to prevent
 /// rapid reload loops on flapping networks.
@@ -655,6 +659,87 @@ struct MdnsRuntime {
     own_fullname: Option<String>,
     config: Option<MdnsConfig>,
     stopped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingReload {
+    reason: ReloadReason,
+    burst_started: Instant,
+    due_at: Instant,
+    rate_limited: bool,
+}
+
+impl PendingReload {
+    /// Schedules or coalesces an incoming monitor event.
+    ///
+    /// Returns the updated pending entry and `true` when this event started a
+    /// new burst. Consecutive `NetworkChange` events slide `due_at` forward by
+    /// `debounce` but never past `burst_started + max_wait`. Rate-limited
+    /// entries keep their retry deadline while still allowing reason promotion
+    /// to [`ReloadReason::SystemResume`].
+    fn schedule(
+        current: Option<Self>,
+        reason: ReloadReason,
+        now: Instant,
+        debounce: Duration,
+        max_wait: Duration,
+    ) -> (Self, bool) {
+        let Some(prev) = current else {
+            let due_at = match reason {
+                ReloadReason::SystemResume => now,
+                ReloadReason::NetworkChange => now + debounce.min(max_wait),
+            };
+            return (
+                Self {
+                    reason,
+                    burst_started: now,
+                    due_at,
+                    rate_limited: false,
+                },
+                true,
+            );
+        };
+
+        let merged_reason =
+            if prev.reason == ReloadReason::SystemResume || reason == ReloadReason::SystemResume {
+                ReloadReason::SystemResume
+            } else {
+                reason
+            };
+
+        if prev.rate_limited {
+            return (
+                Self {
+                    reason: merged_reason,
+                    ..prev
+                },
+                false,
+            );
+        }
+
+        let due_at = match merged_reason {
+            ReloadReason::SystemResume => now,
+            ReloadReason::NetworkChange => (now + debounce).min(prev.burst_started + max_wait),
+        };
+        (
+            Self {
+                reason: merged_reason,
+                burst_started: prev.burst_started,
+                due_at,
+                rate_limited: false,
+            },
+            false,
+        )
+    }
+
+    fn deferred(reason: ReloadReason, now: Instant, retry_after: Duration) -> Self {
+        Self {
+            reason,
+            burst_started: now,
+            due_at: now + retry_after,
+            rate_limited: true,
+        }
+    }
 }
 
 enum MonitorSignal {
@@ -964,7 +1049,7 @@ fn spawn_reload_worker(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut guard = ReloadGuard::new(initial_ipv4s, RELOAD_MIN_INTERVAL);
-        let mut pending: Option<(ReloadReason, Instant)> = None;
+        let mut pending: Option<PendingReload> = None;
 
         loop {
             let signal = match pending {
@@ -972,8 +1057,8 @@ fn spawn_reload_worker(
                     Ok(sig) => Some(sig),
                     Err(_) => break,
                 },
-                Some((_, due_at)) => {
-                    let wait = due_at.saturating_duration_since(Instant::now());
+                Some(item) => {
+                    let wait = item.due_at.saturating_duration_since(Instant::now());
                     match rx.recv_timeout(wait) {
                         Ok(sig) => Some(sig),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
@@ -986,34 +1071,51 @@ fn spawn_reload_worker(
                 Some(MonitorSignal::Shutdown) => break,
                 Some(MonitorSignal::Event(reason)) => {
                     let now = Instant::now();
-                    let next_due = match reason {
-                        ReloadReason::SystemResume => now,
-                        ReloadReason::NetworkChange => now + NETWORK_DEBOUNCE,
-                    };
-                    // Promote pending reason to SystemResume if either event is resume.
-                    let merged_reason = match pending {
-                        Some((ReloadReason::SystemResume, _)) | None
-                            if reason == ReloadReason::SystemResume =>
-                        {
-                            ReloadReason::SystemResume
+                    let (next, is_new_burst) = PendingReload::schedule(
+                        pending,
+                        reason,
+                        now,
+                        NETWORK_DEBOUNCE,
+                        NETWORK_DEBOUNCE_MAX_WAIT,
+                    );
+                    if is_new_burst {
+                        match next.reason {
+                            ReloadReason::NetworkChange => {
+                                tracing::debug!(
+                                    "network change burst started (checking in {}ms, max wait {}ms)",
+                                    next.due_at.saturating_duration_since(now).as_millis(),
+                                    NETWORK_DEBOUNCE_MAX_WAIT.as_millis()
+                                );
+                            }
+                            ReloadReason::SystemResume => {
+                                tracing::debug!("system resume event received (reloading now)");
+                            }
                         }
-                        Some((ReloadReason::SystemResume, _)) => ReloadReason::SystemResume,
-                        _ => reason,
-                    };
-                    pending = Some((merged_reason, next_due));
+                    }
+                    pending = Some(next);
                 }
                 None => {
-                    let Some((reason, _)) = pending.take() else {
+                    let Some(item) = pending.take() else {
                         continue;
                     };
                     let current_ipv4s = active_local_ipv4s();
-                    match guard.evaluate(reason, current_ipv4s, Instant::now()) {
+                    let now = Instant::now();
+                    let burst_ms = now
+                        .saturating_duration_since(item.burst_started)
+                        .as_millis();
+                    match guard.evaluate(item.reason, current_ipv4s, now) {
                         ReloadDecision::ReloadNow => {
-                            reload_mdns(&runtime, reason, &peer_tx);
+                            tracing::debug!(
+                                "triggering mDNS reload ({}) {}ms after burst start",
+                                item.reason.label(),
+                                burst_ms
+                            );
+                            reload_mdns(&runtime, item.reason, &peer_tx);
                         }
                         ReloadDecision::SkipUnchanged => {
                             tracing::debug!(
-                                "skipping mDNS reload (active local IPv4 set unchanged)"
+                                "skipping mDNS reload (active local IPv4 set unchanged, {}ms after burst start)",
+                                burst_ms
                             );
                         }
                         ReloadDecision::RateLimited { retry_after } => {
@@ -1021,7 +1123,7 @@ fn spawn_reload_worker(
                                 "deferring mDNS reload by {}ms (rate limit)",
                                 retry_after.as_millis()
                             );
-                            pending = Some((reason, Instant::now() + retry_after));
+                            pending = Some(PendingReload::deferred(item.reason, now, retry_after));
                         }
                     }
                 }
@@ -1615,5 +1717,82 @@ mod tests {
         // After clearing, a fresh peer on the new network does not inherit stale addresses.
         registry.upsert(make_peer(new_v4));
         assert_eq!(registry.get("J5nP").unwrap().all_addrs(), vec![new_v4]);
+    }
+
+    #[test]
+    fn pending_reload_debounces_and_caps_burst_max_wait() {
+        let t0 = Instant::now();
+        let debounce = Duration::from_secs(1);
+        let max_wait = Duration::from_secs(2);
+
+        // Single event schedules `debounce` from t0 and marks a new burst.
+        let (p1, is_new) =
+            PendingReload::schedule(None, ReloadReason::NetworkChange, t0, debounce, max_wait);
+        assert!(is_new);
+        assert_eq!(p1.reason, ReloadReason::NetworkChange);
+        assert_eq!(p1.due_at, t0 + Duration::from_secs(1));
+
+        // Event at +700ms slides `due_at` to +1700ms without resetting burst_started.
+        let (p2, is_new) = PendingReload::schedule(
+            Some(p1),
+            ReloadReason::NetworkChange,
+            t0 + Duration::from_millis(700),
+            debounce,
+            max_wait,
+        );
+        assert!(!is_new);
+        assert_eq!(p2.burst_started, t0);
+        assert_eq!(p2.due_at, t0 + Duration::from_millis(1700));
+
+        // Event at +1500ms is capped at burst_started + max_wait (+2000ms).
+        let (p3, is_new) = PendingReload::schedule(
+            Some(p2),
+            ReloadReason::NetworkChange,
+            t0 + Duration::from_millis(1500),
+            debounce,
+            max_wait,
+        );
+        assert!(!is_new);
+        assert_eq!(p3.due_at, t0 + Duration::from_secs(2));
+
+        // SystemResume promotes the pending burst to immediate.
+        let t_resume = t0 + Duration::from_millis(1600);
+        let (p4, is_new) = PendingReload::schedule(
+            Some(p3),
+            ReloadReason::SystemResume,
+            t_resume,
+            debounce,
+            max_wait,
+        );
+        assert!(!is_new);
+        assert_eq!(p4.reason, ReloadReason::SystemResume);
+        assert_eq!(p4.due_at, t_resume);
+
+        // Subsequent NetworkChange keeps the promoted SystemResume reason and immediate deadline.
+        let (p5, is_new) = PendingReload::schedule(
+            Some(p4),
+            ReloadReason::NetworkChange,
+            t_resume + Duration::from_millis(50),
+            debounce,
+            max_wait,
+        );
+        assert!(!is_new);
+        assert_eq!(p5.reason, ReloadReason::SystemResume);
+        assert_eq!(p5.due_at, t_resume + Duration::from_millis(50));
+
+        // Rate-limited entries hold their retry deadline while still allowing reason promotion.
+        let deferred =
+            PendingReload::deferred(ReloadReason::NetworkChange, t0, Duration::from_millis(2500));
+        let (held, is_new) = PendingReload::schedule(
+            Some(deferred),
+            ReloadReason::SystemResume,
+            t0 + Duration::from_millis(500),
+            debounce,
+            max_wait,
+        );
+        assert!(!is_new);
+        assert_eq!(held.reason, ReloadReason::SystemResume);
+        assert_eq!(held.due_at, t0 + Duration::from_millis(2500));
+        assert!(held.rate_limited);
     }
 }
